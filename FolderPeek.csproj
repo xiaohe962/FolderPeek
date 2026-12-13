@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Resources\app.ico</ApplicationIcon>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>FolderPeek</RootNamespace>
+    <RollForward>LatestMajor</RollForward>
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
+
+    <!-- 完整 PE 版本元数据（降低独立 EXE 安全软件误报率） -->
+    <Version>1.2.0</Version>
+    <AssemblyVersion>1.2.0.0</AssemblyVersion>
+    <FileVersion>1.2.0.0</FileVersion>
+    <Company>FolderPeek Contributors</Company>
+    <Product>FolderPeek</Product>
+    <AssemblyTitle>FolderPeek - 桌面文件夹悬浮速览工具</AssemblyTitle>
+    <FileDescription>FolderPeek - 桌面文件夹悬浮速览工具</FileDescription>
+    <Copyright>Copyright © 2026 FolderPeek Contributors</Copyright>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\app.ico" />
+  </ItemGroup>
+
+</Project>
