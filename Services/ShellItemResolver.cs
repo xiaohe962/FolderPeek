@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Windows;
 using System.Windows.Automation;
 using FolderPeek.Native;
@@ -14,54 +15,104 @@ namespace FolderPeek.Services
         public string FolderPath { get; set; } = string.Empty;
         public string FolderName { get; set; } = string.Empty;
         public Rect PhysicalBoundingRect { get; set; }
+        public CancellationToken CancellationToken { get; set; } = CancellationToken.None;
     }
 
     public static class ShellItemResolver
     {
-        // 静态缓存已知桌面物理路径，消除每次悬停重复调用的 COM 开销
-        private static readonly string? _userDesktop = ShellNative.GetKnownFolderPath(ShellNative.FOLDERID_Desktop);
-        private static readonly string? _publicDesktop = ShellNative.GetKnownFolderPath(ShellNative.FOLDERID_PublicDesktop);
+        private const long DesktopPathTtlMs = 10_000;
+        private static readonly object _desktopPathLock = new();
+        private static long _lastDesktopPathTick = -DesktopPathTtlMs;
+        private static volatile string? _userDesktop;
+        private static volatile string? _publicDesktop;
 
         // 按需懒加载缓存：[iniPath] -> (LastWriteUtc, LocalizedName -> PhysicalFileName)
         private static readonly ConcurrentDictionary<string, (DateTime LastWriteUtc, Dictionary<string, string> Map)> _localizedIniCache = new();
 
-        private static readonly CacheRequest _listItemCacheRequest = CreateCacheRequest();
-
-        private static CacheRequest CreateCacheRequest()
+        public static void InvalidateDesktopPathCache()
         {
-            var cr = new CacheRequest();
-            cr.Add(AutomationElement.ControlTypeProperty);
-            cr.Add(AutomationElement.NameProperty);
-            cr.Add(AutomationElement.BoundingRectangleProperty);
-            cr.TreeScope = TreeScope.Element;
-            return cr;
+            Interlocked.Exchange(ref _lastDesktopPathTick, -DesktopPathTtlMs);
+        }
+
+        private static (string? UserDesktop, string? PublicDesktop) GetDesktopPaths()
+        {
+            long now = Environment.TickCount64;
+            long last = Interlocked.Read(ref _lastDesktopPathTick);
+
+            if (now - last >= DesktopPathTtlMs || string.IsNullOrEmpty(_userDesktop))
+            {
+                lock (_desktopPathLock)
+                {
+                    now = Environment.TickCount64;
+                    if (now - _lastDesktopPathTick >= DesktopPathTtlMs || string.IsNullOrEmpty(_userDesktop))
+                    {
+                        _userDesktop = ShellNative.GetKnownFolderPath(ShellNative.FOLDERID_Desktop);
+                        _publicDesktop = ShellNative.GetKnownFolderPath(ShellNative.FOLDERID_PublicDesktop);
+                        Interlocked.Exchange(ref _lastDesktopPathTick, now);
+                    }
+                }
+            }
+
+            return (_userDesktop, _publicDesktop);
+        }
+
+        private static bool IsAllowedDesktopOrTooltipClass(string className)
+        {
+            return className == "Progman" ||
+                   className == "WorkerW" ||
+                   className == "SysListView32" ||
+                   className == "SHELLDLL_DefView" ||
+                   className == "tooltips_class32";
+        }
+
+        private static string GetWindowClassName(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return string.Empty;
+            var sb = new StringBuilder(256);
+            int len = Win32.GetClassName(hwnd, sb, sb.Capacity);
+            return len > 0 ? sb.ToString() : string.Empty;
         }
 
         public static DesktopTargetInfo? ResolveAtPoint(Point physicalPt)
         {
             try
             {
-                // 1. 廉价 Win32 句柄前置拦截：在发起跨进程 UIA RPC 前，直接淘汰所有非桌面窗口
+                // 1. 兼容透明覆盖层与工具气泡的前置 Win32 过滤
                 var pt = new Win32.POINT { X = (int)Math.Round(physicalPt.X), Y = (int)Math.Round(physicalPt.Y) };
                 IntPtr hitHwnd = Win32.WindowFromPoint(pt);
                 if (hitHwnd == IntPtr.Zero) return null;
 
                 IntPtr hitRoot = Win32.GetAncestor(hitHwnd, Win32.GA_ROOT);
-                if (hitRoot == IntPtr.Zero) return null;
+                if (hitRoot == IntPtr.Zero) hitRoot = hitHwnd;
 
-                var rootSb = new StringBuilder(256);
-                Win32.GetClassName(hitRoot, rootSb, 256);
-                string hitRootClass = rootSb.ToString();
-                if (hitRootClass != "Progman" && hitRootClass != "WorkerW")
+                long leafExStyle = Win32.GetWindowLongPtr(hitHwnd, Win32.GWL_EXSTYLE).ToInt64();
+                long rootExStyle = hitRoot != hitHwnd
+                    ? Win32.GetWindowLongPtr(hitRoot, Win32.GWL_EXSTYLE).ToInt64()
+                    : leafExStyle;
+
+                bool isTransparentOverlay = ((leafExStyle | rootExStyle) & Win32.WS_EX_TRANSPARENT) != 0;
+
+                string leafClass = GetWindowClassName(hitHwnd);
+                string rootClass = hitRoot != hitHwnd ? GetWindowClassName(hitRoot) : leafClass;
+                bool isAllowedClass = IsAllowedDesktopOrTooltipClass(leafClass) || IsAllowedDesktopOrTooltipClass(rootClass);
+
+                // 仅当既不具备 WS_EX_TRANSPARENT 样式，又不在桌面/系统气泡允许类名列表中时，才提前淘汰
+                if (!isTransparentOverlay && !isAllowedClass)
                 {
                     return null;
                 }
 
-                // 2. 启用 CacheRequest 批量预取属性并沿 UIA 树回溯至 ListItem
+                // 2. 每次局部实例化轻量 CacheRequest（严禁静态共享引发跨线程栈竞争异常）
+                var cacheRequest = new CacheRequest();
+                cacheRequest.Add(AutomationElement.ControlTypeProperty);
+                cacheRequest.Add(AutomationElement.NameProperty);
+                cacheRequest.Add(AutomationElement.BoundingRectangleProperty);
+                cacheRequest.TreeScope = TreeScope.Element;
+
                 string rawName;
                 Rect itemRect;
 
-                using (_listItemCacheRequest.Activate())
+                using (cacheRequest.Activate())
                 {
                     var element = AutomationElement.FromPoint(physicalPt);
                     if (element == null) return null;
@@ -69,7 +120,7 @@ namespace FolderPeek.Services
                     var walker = TreeWalker.ControlViewWalker;
                     while (element != null && element.Cached.ControlType != ControlType.ListItem)
                     {
-                        element = walker.GetParent(element, _listItemCacheRequest);
+                        element = walker.GetParent(element, cacheRequest);
                     }
 
                     if (element == null) return null;
@@ -78,15 +129,16 @@ namespace FolderPeek.Services
                     itemRect = element.Cached.BoundingRectangle;
                 }
 
-                if (string.IsNullOrWhiteSpace(rawName) || string.IsNullOrEmpty(_userDesktop)) return null;
+                var (userDesktop, publicDesktop) = GetDesktopPaths();
+                if (string.IsNullOrWhiteSpace(rawName) || string.IsNullOrEmpty(userDesktop)) return null;
 
                 // 3. 常规四段式极速探测链
                 string[] candidates =
                 {
-                    Path.Combine(_userDesktop, rawName),
-                    Path.Combine(_userDesktop, rawName + ".lnk"),
-                    string.IsNullOrEmpty(_publicDesktop) ? string.Empty : Path.Combine(_publicDesktop, rawName),
-                    string.IsNullOrEmpty(_publicDesktop) ? string.Empty : Path.Combine(_publicDesktop, rawName + ".lnk")
+                    Path.Combine(userDesktop, rawName),
+                    Path.Combine(userDesktop, rawName + ".lnk"),
+                    string.IsNullOrEmpty(publicDesktop) ? string.Empty : Path.Combine(publicDesktop, rawName),
+                    string.IsNullOrEmpty(publicDesktop) ? string.Empty : Path.Combine(publicDesktop, rawName + ".lnk")
                 };
 
                 foreach (var candidate in candidates)
@@ -95,8 +147,8 @@ namespace FolderPeek.Services
                     if (targetInfo != null) return targetInfo;
                 }
 
-                // 4. 按需懒加载 desktop.ini [LocalizedFileNames] 映射（仅常规探测未命中时触发）
-                return TryResolveLocalizedDesktopItem(rawName, itemRect);
+                // 4. 按需懒加载 desktop.ini [LocalizedFileNames] 映射
+                return TryResolveLocalizedDesktopItem(rawName, itemRect, userDesktop, publicDesktop);
             }
             catch
             {
@@ -135,9 +187,13 @@ namespace FolderPeek.Services
             return null;
         }
 
-        private static DesktopTargetInfo? TryResolveLocalizedDesktopItem(string rawName, Rect itemRect)
+        private static DesktopTargetInfo? TryResolveLocalizedDesktopItem(
+            string rawName,
+            Rect itemRect,
+            string? userDesktop,
+            string? publicDesktop)
         {
-            string?[] desktopDirs = { _userDesktop, _publicDesktop };
+            string?[] desktopDirs = { userDesktop, publicDesktop };
 
             foreach (var dir in desktopDirs)
             {

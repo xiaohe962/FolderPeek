@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using FolderPeek.Services;
 
 namespace FolderPeek.UI.Controls
@@ -20,6 +21,9 @@ namespace FolderPeek.UI.Controls
             get => (PeekItemModel?)GetValue(ItemModelProperty);
             set => SetValue(ItemModelProperty, value);
         }
+
+        private bool _pendingCloseAfterExecute = false;
+        private DispatcherTimer? _delayedCloseTimer;
 
         public event Action<PeekItemModel>? ItemHovered;
         public event Action? ItemUnhovered;
@@ -82,7 +86,9 @@ namespace FolderPeek.UI.Controls
                             : (Path.GetDirectoryName(ItemModel.FullPath) ?? string.Empty)
                     };
                     Process.Start(psi);
-                    ItemExecuted?.Invoke(); // 拉起目标后立即触发主窗口收起，避免单实例应用滞留
+
+                    // 等待 MouseLeftButtonUp 或 40ms 延迟后再隐窗，防止 MouseUp 穿透至底层桌面引发误选或误点击
+                    SchedulePostExecuteClose();
                 }
                 catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
                 {
@@ -93,6 +99,38 @@ namespace FolderPeek.UI.Controls
                     // 其他不可启动异常静默防崩溃
                 }
             }
+        }
+
+        private void ItemBorder_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (_pendingCloseAfterExecute)
+            {
+                e.Handled = true;
+                CompletePendingClose();
+            }
+        }
+
+        private void SchedulePostExecuteClose()
+        {
+            _pendingCloseAfterExecute = true;
+
+            _delayedCloseTimer?.Stop();
+            _delayedCloseTimer = new DispatcherTimer(DispatcherPriority.Input)
+            {
+                Interval = TimeSpan.FromMilliseconds(40)
+            };
+            _delayedCloseTimer.Tick += (s, args) => CompletePendingClose();
+            _delayedCloseTimer.Start();
+        }
+
+        private void CompletePendingClose()
+        {
+            _delayedCloseTimer?.Stop();
+            _delayedCloseTimer = null;
+
+            if (!_pendingCloseAfterExecute) return;
+            _pendingCloseAfterExecute = false;
+            ItemExecuted?.Invoke();
         }
     }
 }

@@ -78,6 +78,8 @@ namespace FolderPeek
 
         private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
         {
+            ShellItemResolver.InvalidateDesktopPathCache();
+
             if (e.Reason == SessionSwitchReason.SessionUnlock)
             {
                 Dispatcher.BeginInvoke(ReinstallAllHooks);
@@ -107,7 +109,7 @@ namespace FolderPeek
             _mouseHook?.Dispose();
             _foregroundWatcher?.Dispose();
             _trayManager?.Dispose();
-            StaThumbnailWorker.Instance.Dispose();
+            StaShellWorker.Instance.Dispose();
 
             if (_singleInstanceMutex != null)
             {

@@ -10,7 +10,8 @@
             Background="Transparent"
             MouseEnter="ItemBorder_MouseEnter"
             MouseLeave="ItemBorder_MouseLeave"
-            MouseLeftButtonDown="ItemBorder_MouseLeftButtonDown">
+            MouseLeftButtonDown="ItemBorder_MouseLeftButtonDown"
+            MouseLeftButtonUp="ItemBorder_MouseLeftButtonUp">
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="36"/>

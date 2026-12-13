@@ -7,6 +7,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Threading;
 using FolderPeek.Native;
 using FolderPeek.Services;
 using FolderPeek.UI.Controls;
@@ -27,9 +28,17 @@ namespace FolderPeek.UI
         private bool _isExpandingWaterfall = false;
         private double _dpiScaleX = 1.0;
         private double _dpiScaleY = 1.0;
-        private IntPtr _lastMonitorHandle = IntPtr.Zero;
         private RenderTier _renderTier = RenderTier.Tier1Win11Acrylic;
         private long _showSequence = 0;
+
+        // 由 SetWindowPos 独占管理的真实物理位置与矩形缓存
+        private Rect _currentWindowPhysicalRect = Rect.Empty;
+        private int _expandAnchorPhysX = 0;
+        private int _expandAnchorBottomPhysY = 0;
+
+        // 防止点击按钮时 MouseDown 立即隐窗导致 MouseUp 穿透
+        private bool _pendingButtonClose = false;
+        private DispatcherTimer? _buttonCloseTimer;
 
         public event Action? WindowClosed;
         public event Action<DesktopTargetInfo, Rect>? WindowPositioned;
@@ -38,6 +47,30 @@ namespace FolderPeek.UI
         {
             InitializeComponent();
             Loaded += (s, e) => ApplyDwmBackdrop();
+            SizeChanged += PeekWindow_SizeChanged;
+            OpenExplorerBtn.MouseLeftButtonUp += OpenExplorerBtn_MouseLeftButtonUp;
+        }
+
+        private void PeekWindow_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            // 当向上展开瀑布流拉伸高度时，通过 SetWindowPos 贴紧底边锚点向上平移，全程不碰 WPF Left/Top 属性
+            if (_isExpandingWaterfall && _isFlippedUpward)
+            {
+                var hwnd = new WindowInteropHelper(this).Handle;
+                if (hwnd != IntPtr.Zero)
+                {
+                    int curPhysH = (int)Math.Round(e.NewSize.Height * _dpiScaleY);
+                    int newPhysY = _expandAnchorBottomPhysY - curPhysH;
+                    Win32.SetWindowPos(
+                        hwnd,
+                        IntPtr.Zero,
+                        _expandAnchorPhysX,
+                        newPhysY,
+                        0,
+                        0,
+                        Win32.SWP_NOACTIVATE | Win32.SWP_NOSIZE | Win32.SWP_NOZORDER);
+                }
+            }
         }
 
         protected override void OnSourceInitialized(EventArgs e)
@@ -136,7 +169,7 @@ namespace FolderPeek.UI
                 }
                 else
                 {
-                    // Tier 3: Win10 / 关闭合成 / RDP，跳过所有 DWM 玻璃 API，采用 0px 直角边框 + #F21E1E1E 纯色底 + 1px #40FFFFFF 边框
+                    // Tier 3: Win10 / 关闭合成 / RDP，跳过所有 DWM 玻璃 API 与 SetWindowRgn 裁剪，采用 0px 直角边框 + #F21E1E1E 纯色底 + 1px #40FFFFFF 边框
                     Background = new SolidColorBrush(Color.FromArgb(0xF2, 0x1E, 0x1E, 0x1E));
                     RootBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF));
                     RootBorder.CornerRadius = new CornerRadius(0);
@@ -152,7 +185,7 @@ namespace FolderPeek.UI
 
         private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
-            // 四道零白闪防线之 2：拦截 WM_ERASEBKGND，禁止系统默认白色擦除
+            // 四道零白闪防线之 2：拦截 WM_ERASEBKGND，禁止系统默认白色擦除（严禁拦截 WM_DPICHANGED）
             if (msg == Win32.WM_ERASEBKGND)
             {
                 handled = true;
@@ -185,13 +218,12 @@ namespace FolderPeek.UI
             _currentTarget = target;
             _isExpandingWaterfall = false;
 
-            // 1. 扫描当前文件夹内容
-            var items = await FolderScanService.ScanPreviewItemsAsync(target.FolderPath, false);
-            if (seq != _showSequence) return;
+            // 1. 扫描当前文件夹内容（带联动取消令牌）
+            var items = await FolderScanService.ScanPreviewItemsAsync(target.FolderPath, false, target.CancellationToken);
+            if (seq != _showSequence || target.CancellationToken.IsCancellationRequested) return;
 
-            // 2. 彻底解除 Height 与 Top 上附着的一切动画时钟，归还属性赋值控制权
+            // 2. 彻底解除 Height 上附着的一切动画时钟，归还属性赋值控制权
             BeginAnimation(HeightProperty, null);
-            BeginAnimation(TopProperty, null);
             ResetViews();
 
             double targetWidth = 276;
@@ -201,7 +233,7 @@ namespace FolderPeek.UI
             {
                 EmptyNoticeText.Visibility = Visibility.Visible;
                 targetWidth = 200;
-                targetHeight = 82; // 空文件夹微型卡片
+                targetHeight = 82;
                 InfoBarText.Text = target.FolderName;
             }
             else
@@ -209,18 +241,16 @@ namespace FolderPeek.UI
                 GridContainer.Visibility = Visibility.Visible;
                 PopulateGrid(items);
 
-                // 精确行数算法：每 3 个文件占一行
                 int rowCount = (items.Count + 2) / 3;
                 if (rowCount < 1) rowCount = 1;
 
-                // 每行图标高 74px + 上下边距 16px + 底部栏 32px + 边框 2px = rowCount * 74 + 50
                 targetWidth = 276;
                 targetHeight = rowCount * 74 + 50;
 
                 InfoBarText.Text = $"{target.FolderName} (共 {items.Count} 项)";
             }
 
-            // 3. 多屏异构 DPI 物理像素换算与安全钳位（不依赖窗口当前旧 DPI）
+            // 3. 多屏异构 DPI 物理像素换算与安全钳位（不依赖窗口旧 DPI）
             Point centerPt = new Point(
                 target.PhysicalBoundingRect.Left + target.PhysicalBoundingRect.Width / 2.0,
                 target.PhysicalBoundingRect.Top + target.PhysicalBoundingRect.Height / 2.0);
@@ -233,10 +263,10 @@ namespace FolderPeek.UI
             var placement = DpiHelper.CalculatePopupPlacement(folderDipRect, targetWidth, targetHeight, monInfo, 8.0);
             _isFlippedUpward = placement.IsFlippedUpward;
 
-            // 4. 原子级跨屏预定位：在 UpdateLayout() 与 Show() 前通过 SetWindowPos 预迁入目标显示器并触发 WM_DPICHANGED
+            // 4. 位置与尺寸权责分离：物理位置完全由 SetWindowPos 控制（绝不赋值 this.Left / this.Top）
+            // 仅在 !IsVisible 时传 SWP_HIDEWINDOW，已显示时仅用 SWP_NOACTIVATE 直接平移防止闪断
             var hwnd = new WindowInteropHelper(this).EnsureHandle();
-            bool crossMonitorOrHidden = !IsVisible || _lastMonitorHandle != monInfo.MonitorHandle;
-            uint swpFlags = Win32.SWP_NOACTIVATE | (crossMonitorOrHidden ? Win32.SWP_HIDEWINDOW : 0u);
+            uint swpFlags = Win32.SWP_NOACTIVATE | (!IsVisible ? Win32.SWP_HIDEWINDOW : 0u);
             Win32.SetWindowPos(
                 hwnd,
                 Win32.HWND_TOPMOST,
@@ -245,23 +275,25 @@ namespace FolderPeek.UI
                 placement.PhysWidth,
                 placement.PhysHeight,
                 swpFlags);
-            _lastMonitorHandle = monInfo.MonitorHandle;
 
-            // 在完成目标显示器迁移（默认允许 WM_DPICHANGED 更新 HwndTarget 渲染矩阵）后同步 WPF 逻辑坐标与尺寸
+            // 仅赋值目标屏逻辑 DIP 尺寸（允许默认 WM_DPICHANGED 更新 HwndTarget 渲染矩阵）
             Width = targetWidth;
             Height = targetHeight;
-            Left = placement.Left;
-            Top = placement.Top;
 
-            // 5. 精确物理矩形回调给鼠标钩子构建安全凸包
-            var finalPhysicalRect = new Rect(placement.PhysX, placement.PhysY, placement.PhysWidth, placement.PhysHeight);
-            WindowPositioned?.Invoke(target, finalPhysicalRect);
-
-            // 6. 四道零白闪防线之 3 & 4：保持 Opacity=1.0 并清除残留时钟，先同步 UpdateLayout 再 Show
+            // 5. 四道零白闪防线之 3 & 4：保持 Opacity=1.0 并清除残留时钟，先同步 UpdateLayout 再 Show
             BeginAnimation(OpacityProperty, null);
             Opacity = 1.0;
             UpdateLayout();
             Show();
+
+            // 6. 读取并传递真实物理像素矩形给鼠标钩子，防止副屏缩放下点击误判为窗外点击
+            var finalPhysicalRect = new Rect(placement.PhysX, placement.PhysY, placement.PhysWidth, placement.PhysHeight);
+            if (Win32.GetWindowRect(hwnd, out Win32.RECT actualRect) && actualRect.Width > 10 && actualRect.Height > 10)
+            {
+                finalPhysicalRect = new Rect(actualRect.Left, actualRect.Top, actualRect.Width, actualRect.Height);
+            }
+            _currentWindowPhysicalRect = finalPhysicalRect;
+            WindowPositioned?.Invoke(target, finalPhysicalRect);
         }
 
         private void PopulateGrid(List<PeekItemModel> items)
@@ -297,8 +329,8 @@ namespace FolderPeek.UI
             _isExpandingWaterfall = true;
 
             var targetSnapshot = _currentTarget;
-            var allItems = await FolderScanService.ScanPreviewItemsAsync(targetSnapshot.FolderPath, true);
-            if (_currentTarget != targetSnapshot) return;
+            var allItems = await FolderScanService.ScanPreviewItemsAsync(targetSnapshot.FolderPath, true, targetSnapshot.CancellationToken);
+            if (_currentTarget != targetSnapshot || targetSnapshot.CancellationToken.IsCancellationRequested) return;
 
             WaterfallContainer.Children.Clear();
             foreach (var item in allItems)
@@ -311,36 +343,37 @@ namespace FolderPeek.UI
             }
 
             GridContainer.Visibility = Visibility.Collapsed;
+            WaterfallScrollViewer.ScrollToVerticalOffset(0);
             WaterfallScrollViewer.Visibility = Visibility.Visible;
+
+            var hwnd = new WindowInteropHelper(this).Handle;
+            var baseRect = _currentWindowPhysicalRect;
+            if (hwnd != IntPtr.Zero && Win32.GetWindowRect(hwnd, out Win32.RECT winRect) && winRect.Width > 10)
+            {
+                baseRect = new Rect(winRect.Left, winRect.Top, winRect.Width, winRect.Height);
+            }
+
+            _expandAnchorPhysX = (int)Math.Round(baseRect.Left);
+            _expandAnchorBottomPhysY = (int)Math.Round(baseRect.Bottom);
 
             double targetHeight = 350;
             double currentHeight = Height;
-            double deltaH = targetHeight - currentHeight;
 
             var heightAnim = new DoubleAnimation(currentHeight, targetHeight, TimeSpan.FromMilliseconds(180));
-            double finalTop = Top;
-
-            if (_isFlippedUpward)
-            {
-                finalTop = Top - deltaH;
-                var topAnim = new DoubleAnimation(Top, finalTop, TimeSpan.FromMilliseconds(180));
-                BeginAnimation(TopProperty, topAnim);
-            }
-
             BeginAnimation(HeightProperty, heightAnim);
 
-            // 更新展开后的安全凸包物理矩形
-            var expandedPhysicalRect = new Rect(
-                Left * _dpiScaleX,
-                finalTop * _dpiScaleY,
-                Width * _dpiScaleX,
-                targetHeight * _dpiScaleY);
+            int finalPhysHeight = Math.Max(1, (int)Math.Round(targetHeight * _dpiScaleY));
+            int finalPhysY = _isFlippedUpward ? (_expandAnchorBottomPhysY - finalPhysHeight) : (int)Math.Round(baseRect.Top);
+            var expandedPhysicalRect = new Rect(_expandAnchorPhysX, finalPhysY, baseRect.Width, finalPhysHeight);
+            _currentWindowPhysicalRect = expandedPhysicalRect;
             WindowPositioned?.Invoke(targetSnapshot, expandedPhysicalRect);
         }
 
         public void FadeOutAndClose()
         {
             ++_showSequence;
+            _buttonCloseTimer?.Stop();
+            _pendingButtonClose = false;
             Hide();
             ResetViews();
             WindowClosed?.Invoke();
@@ -348,12 +381,11 @@ namespace FolderPeek.UI
 
         private void ResetViews()
         {
-            // 彻底释放一切动画时钟，重置透明度为 1.0
             BeginAnimation(HeightProperty, null);
-            BeginAnimation(TopProperty, null);
             BeginAnimation(OpacityProperty, null);
             Opacity = 1.0;
 
+            WaterfallScrollViewer.ScrollToVerticalOffset(0);
             GridContainer.Children.Clear();
             WaterfallContainer.Children.Clear();
             GridContainer.Visibility = Visibility.Collapsed;
@@ -365,6 +397,7 @@ namespace FolderPeek.UI
         {
             if (_currentTarget != null)
             {
+                e.Handled = true;
                 try
                 {
                     Process.Start(new ProcessStartInfo
@@ -372,7 +405,9 @@ namespace FolderPeek.UI
                         FileName = _currentTarget.FolderPath,
                         UseShellExecute = true
                     });
-                    FadeOutAndClose();
+
+                    // 延迟至 MouseLeftButtonUp 或 40ms 后隐藏，避免 MouseUp 穿透桌面
+                    ScheduleButtonPostExecuteClose();
                 }
                 catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
                 {
@@ -380,6 +415,37 @@ namespace FolderPeek.UI
                 }
                 catch { }
             }
+        }
+
+        private void OpenExplorerBtn_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (_pendingButtonClose)
+            {
+                e.Handled = true;
+                CompleteButtonPendingClose();
+            }
+        }
+
+        private void ScheduleButtonPostExecuteClose()
+        {
+            _pendingButtonClose = true;
+            _buttonCloseTimer?.Stop();
+            _buttonCloseTimer = new DispatcherTimer(DispatcherPriority.Input)
+            {
+                Interval = TimeSpan.FromMilliseconds(40)
+            };
+            _buttonCloseTimer.Tick += (s, args) => CompleteButtonPendingClose();
+            _buttonCloseTimer.Start();
+        }
+
+        private void CompleteButtonPendingClose()
+        {
+            _buttonCloseTimer?.Stop();
+            _buttonCloseTimer = null;
+
+            if (!_pendingButtonClose) return;
+            _pendingButtonClose = false;
+            FadeOutAndClose();
         }
 
         private void OpenExplorerBtn_MouseEnter(object sender, MouseEventArgs e)

@@ -1,45 +1,45 @@
 using System;
 using System.Collections.Concurrent;
 using System.IO;
-using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
-using System.Windows;
-using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Imaging;
-using FolderPeek.Native;
 
 namespace FolderPeek.Services
 {
     public static class SafeIconService
     {
+        private const int MaxCacheEntries = 512;
+
         private static readonly ConcurrentDictionary<string, ImageSource> _genericExtCache = new();
         private static readonly ConcurrentDictionary<string, (DateTime Modified, ImageSource Icon)> _specificItemCache = new();
 
         private static readonly string[] _thumbnailExts = { ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".ico" };
 
-        public static async Task<ImageSource?> GetFileIconAsync(string filePath, bool isDirectory)
+        public static async Task<ImageSource?> GetFileIconAsync(string filePath, bool isDirectory, CancellationToken cancellationToken = default)
         {
+            if (cancellationToken.IsCancellationRequested) return null;
+
             try
             {
                 if (isDirectory)
                 {
-                    return GetFolderIcon(filePath);
+                    return await GetFolderIconAsync(filePath, cancellationToken);
                 }
 
                 string ext = Path.GetExtension(filePath).ToLowerInvariant();
 
-                // 1. 若为常见图片格式，尝试提取本地缩略图
+                // 1. 若为常见图片格式，优先通过 STA 线程提取本地缓存缩略图
                 if (Array.IndexOf(_thumbnailExts, ext) >= 0)
                 {
-                    var thumbnail = await StaThumbnailWorker.Instance.GetThumbnailAsync(filePath, 64, 64);
-                    if (thumbnail != null)
+                    var thumbnail = await StaShellWorker.Instance.GetThumbnailAsync(filePath, 64, 64, cancellationToken);
+                    if (thumbnail != null || cancellationToken.IsCancellationRequested)
                     {
                         return thumbnail;
                     }
                 }
 
-                // 2. 独立项（.exe, .lnk）或普通项区分缓存
+                // 2. 独立项（.exe, .lnk）与普通扩展名分别查缓存
                 bool isSpecial = ext == ".exe" || ext == ".lnk";
                 if (!isSpecial && _genericExtCache.TryGetValue(ext, out var cachedExtIcon))
                 {
@@ -55,17 +55,17 @@ namespace FolderPeek.Services
                     }
                 }
 
-                // 3. 调用 SHGetFileInfo 提取系统级图标
-                var icon = ExtractIconWithSafeDestroy(filePath);
+                // 3. 统一调度至专用 STA 线程执行 SHGetFileInfo，防止 MTA 触发第三方 Shell 扩展崩溃或死锁
+                var icon = await StaShellWorker.Instance.GetShellIconAsync(filePath, cancellationToken);
                 if (icon != null)
                 {
                     if (!isSpecial)
                     {
-                        _genericExtCache.TryAdd(ext, icon);
+                        SetBoundedGenericCache(ext, icon);
                     }
                     else
                     {
-                        _specificItemCache[filePath] = (File.GetLastWriteTimeUtc(filePath), icon);
+                        SetBoundedSpecificCache(filePath, File.GetLastWriteTimeUtc(filePath), icon);
                     }
                 }
                 return icon;
@@ -76,7 +76,7 @@ namespace FolderPeek.Services
             }
         }
 
-        private static ImageSource? GetFolderIcon(string folderPath)
+        private static async Task<ImageSource?> GetFolderIconAsync(string folderPath, CancellationToken cancellationToken)
         {
             bool hasCustomSettings = false;
             long desktopIniTicks = 0;
@@ -105,7 +105,7 @@ namespace FolderPeek.Services
             {
             }
 
-            // A. 自定义图标文件夹：将 desktop.ini LastWriteTimeUtc.Ticks 纳入缓存键与版本校验，防止原地换图标不更新目录时间导致缓存失效滞后
+            // A. 自定义图标文件夹：将 desktop.ini LastWriteTimeUtc.Ticks 纳入缓存键与版本校验
             if (hasCustomSettings)
             {
                 string cacheKey = $"folder:{folderPath.ToLowerInvariant()}|{desktopIniTicks}";
@@ -114,18 +114,16 @@ namespace FolderPeek.Services
                     return cachedCustom.Icon;
                 }
 
-                // 优先通过 Shell 针对文件夹物理路径提取自定义图标
-                var customIcon = ExtractIconWithSafeDestroy(folderPath);
+                ImageSource? customIcon = await StaShellWorker.Instance.GetShellIconAsync(folderPath, cancellationToken);
 
-                // 若系统提取失败，解析 desktop.ini 作为第二重兜底保障
-                if (customIcon == null)
+                if (customIcon == null && !cancellationToken.IsCancellationRequested)
                 {
-                    customIcon = TryParseDesktopIniIcon(folderPath);
+                    customIcon = await TryParseDesktopIniIconAsync(folderPath, cancellationToken);
                 }
 
                 if (customIcon != null)
                 {
-                    _specificItemCache[cacheKey] = (timeStamp, customIcon);
+                    SetBoundedSpecificCache(cacheKey, timeStamp, customIcon);
                     return customIcon;
                 }
             }
@@ -136,15 +134,15 @@ namespace FolderPeek.Services
                 return cachedFolder;
             }
 
-            var defaultFolderIcon = ExtractIconWithSafeDestroy(folderPath);
+            var defaultFolderIcon = await StaShellWorker.Instance.GetShellIconAsync(folderPath, cancellationToken);
             if (defaultFolderIcon != null)
             {
-                _genericExtCache.TryAdd("__folder__", defaultFolderIcon);
+                SetBoundedGenericCache("__folder__", defaultFolderIcon);
             }
             return defaultFolderIcon;
         }
 
-        private static ImageSource? TryParseDesktopIniIcon(string folderPath)
+        private static async Task<ImageSource?> TryParseDesktopIniIconAsync(string folderPath, CancellationToken cancellationToken)
         {
             try
             {
@@ -193,7 +191,7 @@ namespace FolderPeek.Services
 
                     if (File.Exists(iconPath))
                     {
-                        return ExtractIconFromFile(iconPath, iconIndex);
+                        return await ExtractIconFromFileAsync(iconPath, iconIndex, cancellationToken);
                     }
                 }
             }
@@ -204,38 +202,23 @@ namespace FolderPeek.Services
             return null;
         }
 
-        private static ImageSource? ExtractIconFromFile(string filePath, int iconIndex)
+        private static async Task<ImageSource?> ExtractIconFromFileAsync(string filePath, int iconIndex, CancellationToken cancellationToken)
         {
             try
             {
                 string ext = Path.GetExtension(filePath).ToLowerInvariant();
                 if (ext == ".ico" && iconIndex == 0)
                 {
-                    return ExtractIconWithSafeDestroy(filePath);
+                    return await StaShellWorker.Instance.GetShellIconAsync(filePath, cancellationToken);
                 }
 
-                IntPtr hIconLarge = IntPtr.Zero;
-                IntPtr hIconSmall = IntPtr.Zero;
-                try
+                var extracted = await StaShellWorker.Instance.ExtractIconExAsync(filePath, iconIndex, cancellationToken);
+                if (extracted != null || cancellationToken.IsCancellationRequested)
                 {
-                    uint count = ShellNative.ExtractIconEx(filePath, iconIndex, out hIconLarge, out hIconSmall, 1);
-                    if (count > 0 && hIconLarge != IntPtr.Zero)
-                    {
-                        var bs = Imaging.CreateBitmapSourceFromHIcon(
-                            hIconLarge,
-                            Int32Rect.Empty,
-                            BitmapSizeOptions.FromEmptyOptions());
-                        bs.Freeze();
-                        return bs;
-                    }
-                }
-                finally
-                {
-                    if (hIconLarge != IntPtr.Zero) Win32.DestroyIcon(hIconLarge);
-                    if (hIconSmall != IntPtr.Zero) Win32.DestroyIcon(hIconSmall);
+                    return extracted;
                 }
 
-                return ExtractIconWithSafeDestroy(filePath);
+                return await StaShellWorker.Instance.GetShellIconAsync(filePath, cancellationToken);
             }
             catch
             {
@@ -243,37 +226,22 @@ namespace FolderPeek.Services
             }
         }
 
-        private static ImageSource? ExtractIconWithSafeDestroy(string path)
+        private static void SetBoundedGenericCache(string key, ImageSource icon)
         {
-            var shinfo = new ShellNative.SHFILEINFO();
-            uint flags = ShellNative.SHGFI_ICON | ShellNative.SHGFI_LARGEICON;
-
-            IntPtr res = ShellNative.SHGetFileInfo(
-                path,
-                0,
-                ref shinfo,
-                (uint)Marshal.SizeOf(shinfo),
-                flags);
-
-            if (res == IntPtr.Zero || shinfo.hIcon == IntPtr.Zero)
+            if (_genericExtCache.Count >= MaxCacheEntries && !_genericExtCache.ContainsKey(key))
             {
-                return null;
+                _genericExtCache.Clear();
             }
+            _genericExtCache.TryAdd(key, icon);
+        }
 
-            try
+        private static void SetBoundedSpecificCache(string key, DateTime modified, ImageSource icon)
+        {
+            if (_specificItemCache.Count >= MaxCacheEntries && !_specificItemCache.ContainsKey(key))
             {
-                var bs = Imaging.CreateBitmapSourceFromHIcon(
-                    shinfo.hIcon,
-                    Int32Rect.Empty,
-                    BitmapSizeOptions.FromEmptyOptions());
-                bs.Freeze(); // 确保跨线程与低 GC
-                return bs;
+                _specificItemCache.Clear();
             }
-            finally
-            {
-                // 100% 显式回收 User32 HICON
-                Win32.DestroyIcon(shinfo.hIcon);
-            }
+            _specificItemCache[key] = (modified, icon);
         }
     }
 }

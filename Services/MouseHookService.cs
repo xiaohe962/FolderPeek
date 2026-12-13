@@ -26,6 +26,8 @@ namespace FolderPeek.Services
 
         private Point _lastMousePos;
         private long _currentRequestId = 0;
+        private CancellationTokenSource? _activeHoverCts;
+        private readonly object _ctsLock = new();
 
         // 无锁合并鼠标移动坐标，避免高频移动打满 UI Dispatcher 队列
         private long _latestMovePackedPt = 0;
@@ -184,9 +186,23 @@ namespace FolderPeek.Services
             }
         }
 
+        private void CancelAndDisposeHoverCts()
+        {
+            lock (_ctsLock)
+            {
+                if (_activeHoverCts != null)
+                {
+                    try { _activeHoverCts.Cancel(); } catch { }
+                    try { _activeHoverCts.Dispose(); } catch { }
+                    _activeHoverCts = null;
+                }
+            }
+        }
+
         public void InvalidatePendingHover()
         {
             Interlocked.Increment(ref _currentRequestId);
+            CancelAndDisposeHoverCts();
 
             if (_uiDispatcher.CheckAccess())
             {
@@ -288,7 +304,15 @@ namespace FolderPeek.Services
             int y = (int)packed;
             var currentPt = new Point(x, y);
 
-            // 1. 若窗口可见，维护安全凸包离开判定
+            // 1. 若悬浮窗可见且光标已进入悬浮窗物理矩形内，直接维持显示并禁止启动/重置 _hoverTimer
+            if (_isWindowVisible && !_activeWindowRect.IsEmpty && _activeWindowRect.Contains(currentPt))
+            {
+                _exitGraceTimer.Stop();
+                _hoverTimer.Stop();
+                return;
+            }
+
+            // 2. 若窗口可见但光标位于桌面图标与窗口之间（安全凸包内），暂停退出倒计时
             if (_isWindowVisible && !_activeSafeHull.IsEmpty)
             {
                 if (_activeSafeHull.Contains(currentPt))
@@ -301,7 +325,7 @@ namespace FolderPeek.Services
                 }
             }
 
-            // 2. 悬停检测（4px 移动容差）
+            // 3. 悬停检测（4px 移动容差）
             if (Math.Abs(currentPt.X - _lastMousePos.X) > 4 || Math.Abs(currentPt.Y - _lastMousePos.Y) > 4)
             {
                 _lastMousePos = currentPt;
@@ -384,24 +408,48 @@ namespace FolderPeek.Services
             _hoverTimer.Stop();
             if (!_isEnabled) return;
 
+            // 光标位于可见悬浮窗内部时，禁止触发桌面图标识别与关闭逻辑
+            if (_isWindowVisible && !_activeWindowRect.IsEmpty)
+            {
+                Win32.GetCursorPos(out var curPos);
+                var physicalCur = new Point(curPos.X, curPos.Y);
+                if (_activeWindowRect.Contains(physicalCur) || _activeWindowRect.Contains(_lastMousePos))
+                {
+                    _exitGraceTimer.Stop();
+                    return;
+                }
+            }
+
             if (ShouldSuppressHover()) return;
 
-            // 跨图标移动防闪烁：在发起新解析前暂停正在倒计时的退出宽限计时器
+            // 跨图标移动防闪烁：在发起新解析前暂停正在倒计时的退出宽限计时器，并取消上一个在途扫描 CTS
             if (_exitGraceTimer.IsEnabled)
             {
                 _exitGraceTimer.Stop();
             }
+
+            CancelAndDisposeHoverCts();
+            var hoverCts = new CancellationTokenSource();
+            lock (_ctsLock)
+            {
+                _activeHoverCts = hoverCts;
+            }
+            CancellationToken hoverToken = hoverCts.Token;
 
             long requestId = Interlocked.Increment(ref _currentRequestId);
             Point targetPt = _lastMousePos;
 
             _ = Task.Run(() =>
             {
+                if (hoverToken.IsCancellationRequested) return;
                 var result = ShellItemResolver.ResolveAtPoint(targetPt);
+                if (hoverToken.IsCancellationRequested) return;
 
                 _uiDispatcher.BeginInvoke(new Action(() =>
                 {
-                    if (!_isEnabled || requestId != Interlocked.Read(ref _currentRequestId))
+                    if (!_isEnabled ||
+                        hoverToken.IsCancellationRequested ||
+                        requestId != Interlocked.Read(ref _currentRequestId))
                     {
                         return;
                     }
@@ -421,6 +469,7 @@ namespace FolderPeek.Services
 
                     if (!_isWindowVisible || !string.Equals(_currentFolderPath, result.FolderPath, StringComparison.OrdinalIgnoreCase))
                     {
+                        result.CancellationToken = hoverToken;
                         ShowRequested?.Invoke(result);
                     }
                 }));
@@ -433,6 +482,7 @@ namespace FolderPeek.Services
             {
                 if (_isDisposed) return;
                 _isDisposed = true;
+                CancelAndDisposeHoverCts();
                 StopHookThread();
                 _hoverTimer.Stop();
                 _exitGraceTimer.Stop();

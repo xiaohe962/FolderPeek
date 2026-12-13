@@ -16,9 +16,9 @@
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
 
     <!-- 完整 PE 版本元数据（降低独立 EXE 安全软件误报率） -->
-    <Version>1.2.0</Version>
-    <AssemblyVersion>1.2.0.0</AssemblyVersion>
-    <FileVersion>1.2.0.0</FileVersion>
+    <Version>1.3.0</Version>
+    <AssemblyVersion>1.3.0.0</AssemblyVersion>
+    <FileVersion>1.3.0.0</FileVersion>
     <Company>FolderPeek Contributors</Company>
     <Product>FolderPeek</Product>
     <AssemblyTitle>FolderPeek - 桌面文件夹悬浮速览工具</AssemblyTitle>
