@@ -26,8 +26,10 @@ namespace FolderPeek.Services
         private static volatile string? _userDesktop;
         private static volatile string? _publicDesktop;
 
-        // 按需懒加载缓存：[iniPath] -> (LastWriteUtc, LocalizedName -> PhysicalFileName)
+        // 桌面根目录 desktop.ini [LocalizedFileNames] 按需缓存
         private static readonly ConcurrentDictionary<string, (DateTime LastWriteUtc, Dictionary<string, string> Map)> _localizedIniCache = new();
+        // 一级子目录 desktop.ini [.ShellClassInfo] LocalizedResourceName 按需缓存
+        private static readonly ConcurrentDictionary<string, (DateTime LastWriteUtc, string LocalizedName)> _subFolderLocalizedCache = new();
 
         public static void InvalidateDesktopPathCache()
         {
@@ -73,10 +75,12 @@ namespace FolderPeek.Services
             return len > 0 ? sb.ToString() : string.Empty;
         }
 
-        public static DesktopTargetInfo? ResolveAtPoint(Point physicalPt)
+        public static DesktopTargetInfo? ResolveAtPoint(Point physicalPt, CancellationToken cancellationToken = default)
         {
             try
             {
+                if (cancellationToken.IsCancellationRequested) return null;
+
                 // 1. 兼容透明覆盖层与工具气泡的前置 Win32 过滤
                 var pt = new Win32.POINT { X = (int)Math.Round(physicalPt.X), Y = (int)Math.Round(physicalPt.Y) };
                 IntPtr hitHwnd = Win32.WindowFromPoint(pt);
@@ -96,17 +100,17 @@ namespace FolderPeek.Services
                 string rootClass = hitRoot != hitHwnd ? GetWindowClassName(hitRoot) : leafClass;
                 bool isAllowedClass = IsAllowedDesktopOrTooltipClass(leafClass) || IsAllowedDesktopOrTooltipClass(rootClass);
 
-                // 仅当既不具备 WS_EX_TRANSPARENT 样式，又不在桌面/系统气泡允许类名列表中时，才提前淘汰
                 if (!isTransparentOverlay && !isAllowedClass)
                 {
                     return null;
                 }
 
-                // 2. 每次局部实例化轻量 CacheRequest（严禁静态共享引发跨线程栈竞争异常）
+                // 2. 每次局部实例化轻量 CacheRequest，并预缓存 NativeWindowHandle 用于宿主复检
                 var cacheRequest = new CacheRequest();
                 cacheRequest.Add(AutomationElement.ControlTypeProperty);
                 cacheRequest.Add(AutomationElement.NameProperty);
                 cacheRequest.Add(AutomationElement.BoundingRectangleProperty);
+                cacheRequest.Add(AutomationElement.NativeWindowHandleProperty);
                 cacheRequest.TreeScope = TreeScope.Element;
 
                 string rawName;
@@ -127,12 +131,35 @@ namespace FolderPeek.Services
 
                     rawName = element.Cached.Name;
                     itemRect = element.Cached.BoundingRectangle;
+
+                    // 宿主复检：防止透明覆盖层浮于普通资源管理器/文件对话框上方时误命中
+                    // 沿父节点向上查找第一个非零 NativeWindowHandle（兼容 Win11 ListItem 自身句柄为 0 而取 SysListView32）
+                    int hostNativeHandle = 0;
+                    AutomationElement? hostCursor = element;
+                    while (hostCursor != null)
+                    {
+                        hostNativeHandle = hostCursor.Cached.NativeWindowHandle;
+                        if (hostNativeHandle != 0) break;
+                        hostCursor = walker.GetParent(hostCursor, cacheRequest);
+                    }
+
+                    if (hostNativeHandle == 0) return null;
+
+                    IntPtr hostRoot = Win32.GetAncestor(new IntPtr(hostNativeHandle), Win32.GA_ROOT);
+                    if (hostRoot == IntPtr.Zero) hostRoot = new IntPtr(hostNativeHandle);
+                    string hostRootClass = GetWindowClassName(hostRoot);
+                    if (hostRootClass != "Progman" && hostRootClass != "WorkerW")
+                    {
+                        return null;
+                    }
                 }
+
+                if (cancellationToken.IsCancellationRequested) return null;
 
                 var (userDesktop, publicDesktop) = GetDesktopPaths();
                 if (string.IsNullOrWhiteSpace(rawName) || string.IsNullOrEmpty(userDesktop)) return null;
 
-                // 3. 常规四段式极速探测链
+                // 3. 常规四段式极速探测链（内含上游网络离线熔断）
                 string[] candidates =
                 {
                     Path.Combine(userDesktop, rawName),
@@ -143,12 +170,17 @@ namespace FolderPeek.Services
 
                 foreach (var candidate in candidates)
                 {
-                    var targetInfo = TryBuildTargetInfo(candidate, rawName, itemRect);
+                    if (cancellationToken.IsCancellationRequested) return null;
+                    var targetInfo = TryBuildTargetInfo(candidate, rawName, itemRect, cancellationToken);
                     if (targetInfo != null) return targetInfo;
                 }
 
-                // 4. 按需懒加载 desktop.ini [LocalizedFileNames] 映射
-                return TryResolveLocalizedDesktopItem(rawName, itemRect, userDesktop, publicDesktop);
+                // 4. 桌面根目录 desktop.ini [LocalizedFileNames] 按需懒加载映射
+                var rootLocalized = TryResolveLocalizedDesktopItem(rawName, itemRect, userDesktop, publicDesktop, cancellationToken);
+                if (rootLocalized != null) return rootLocalized;
+
+                // 5. 一级子目录内部 <SubFolder>\desktop.ini [.ShellClassInfo] LocalizedResourceName 兜底
+                return TryResolveSubFolderLocalizedDesktopItem(rawName, itemRect, userDesktop, publicDesktop, cancellationToken);
             }
             catch
             {
@@ -156,11 +188,36 @@ namespace FolderPeek.Services
             }
         }
 
-        private static DesktopTargetInfo? TryBuildTargetInfo(string candidate, string displayName, Rect itemRect)
+        private static DesktopTargetInfo? TryBuildTargetInfo(
+            string candidate,
+            string displayName,
+            Rect itemRect,
+            CancellationToken cancellationToken)
         {
-            if (string.IsNullOrEmpty(candidate)) return null;
+            if (string.IsNullOrEmpty(candidate) || cancellationToken.IsCancellationRequested) return null;
 
-            if (Directory.Exists(candidate))
+            // 先解析 .lnk 或直接路径，在 Directory.Exists 之前执行离线网络盘 / UNC 熔断
+            if (candidate.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+            {
+                if (File.Exists(candidate))
+                {
+                    string? target = ShellNative.ResolveShortcutTarget(candidate);
+                    if (!string.IsNullOrEmpty(target) &&
+                        !FolderScanService.IsOfflineNetworkPath(target, cancellationToken) &&
+                        Directory.Exists(target))
+                    {
+                        return new DesktopTargetInfo
+                        {
+                            FolderPath = target,
+                            FolderName = displayName,
+                            PhysicalBoundingRect = itemRect
+                        };
+                    }
+                }
+                return null;
+            }
+
+            if (!FolderScanService.IsOfflineNetworkPath(candidate, cancellationToken) && Directory.Exists(candidate))
             {
                 return new DesktopTargetInfo
                 {
@@ -170,20 +227,6 @@ namespace FolderPeek.Services
                 };
             }
 
-            if (candidate.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) && File.Exists(candidate))
-            {
-                string? target = ShellNative.ResolveShortcutTarget(candidate);
-                if (!string.IsNullOrEmpty(target) && Directory.Exists(target))
-                {
-                    return new DesktopTargetInfo
-                    {
-                        FolderPath = target,
-                        FolderName = displayName,
-                        PhysicalBoundingRect = itemRect
-                    };
-                }
-            }
-
             return null;
         }
 
@@ -191,13 +234,14 @@ namespace FolderPeek.Services
             string rawName,
             Rect itemRect,
             string? userDesktop,
-            string? publicDesktop)
+            string? publicDesktop,
+            CancellationToken cancellationToken)
         {
             string?[] desktopDirs = { userDesktop, publicDesktop };
 
             foreach (var dir in desktopDirs)
             {
-                if (string.IsNullOrEmpty(dir)) continue;
+                if (string.IsNullOrEmpty(dir) || cancellationToken.IsCancellationRequested) continue;
 
                 string iniPath = Path.Combine(dir, "desktop.ini");
                 if (!File.Exists(iniPath)) continue;
@@ -206,13 +250,124 @@ namespace FolderPeek.Services
                 if (map.TryGetValue(rawName, out string? physicalFileName) && !string.IsNullOrEmpty(physicalFileName))
                 {
                     string physicalPath = Path.Combine(dir, physicalFileName);
-                    var resolved = TryBuildTargetInfo(physicalPath, rawName, itemRect)
-                                   ?? TryBuildTargetInfo(physicalPath + ".lnk", rawName, itemRect);
+                    var resolved = TryBuildTargetInfo(physicalPath, rawName, itemRect, cancellationToken)
+                                   ?? TryBuildTargetInfo(physicalPath + ".lnk", rawName, itemRect, cancellationToken);
                     if (resolved != null) return resolved;
                 }
             }
 
             return null;
+        }
+
+        private static DesktopTargetInfo? TryResolveSubFolderLocalizedDesktopItem(
+            string rawName,
+            Rect itemRect,
+            string? userDesktop,
+            string? publicDesktop,
+            CancellationToken cancellationToken)
+        {
+            string?[] desktopDirs = { userDesktop, publicDesktop };
+            var sb = new StringBuilder(512);
+
+            foreach (var desktopDir in desktopDirs)
+            {
+                if (string.IsNullOrEmpty(desktopDir) || !Directory.Exists(desktopDir)) continue;
+
+                try
+                {
+                    var rootInfo = new DirectoryInfo(desktopDir);
+                    foreach (var di in rootInfo.EnumerateDirectories())
+                    {
+                        if (cancellationToken.IsCancellationRequested) return null;
+
+                        // 仅处理带有 ReadOnly 或 System 标记（Windows 启用 desktop.ini 的前提）的一级子目录
+                        if ((di.Attributes & (FileAttributes.ReadOnly | FileAttributes.System)) == 0) continue;
+
+                        try
+                        {
+                            foreach (var fi in di.EnumerateFiles("desktop.ini"))
+                            {
+                                // 严禁读取带有 FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 的纯云端占位符，防止断网水合卡顿
+                                if (((int)fi.Attributes & Win32.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0)
+                                {
+                                    continue;
+                                }
+
+                                string localizedName = GetOrLoadSubFolderLocalizedName(fi, sb);
+                                if (!string.IsNullOrEmpty(localizedName) &&
+                                    string.Equals(localizedName, rawName, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    return new DesktopTargetInfo
+                                    {
+                                        FolderPath = di.FullName,
+                                        FolderName = rawName,
+                                        PhysicalBoundingRect = itemRect
+                                    };
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            return null;
+        }
+
+        private static string GetOrLoadSubFolderLocalizedName(FileInfo iniFile, StringBuilder sb)
+        {
+            try
+            {
+                DateTime writeTime = iniFile.LastWriteTimeUtc;
+                string cacheKey = iniFile.FullName.ToLowerInvariant();
+
+                if (_subFolderLocalizedCache.TryGetValue(cacheKey, out var cached) && cached.LastWriteUtc == writeTime)
+                {
+                    return cached.LocalizedName;
+                }
+
+                sb.Clear();
+                uint len = Win32.GetPrivateProfileStringW(
+                    ".ShellClassInfo",
+                    "LocalizedResourceName",
+                    string.Empty,
+                    sb,
+                    (uint)sb.Capacity,
+                    iniFile.FullName);
+
+                string resolvedName = string.Empty;
+                if (len > 0)
+                {
+                    string rawVal = sb.ToString().Trim();
+                    if (!string.IsNullOrEmpty(rawVal))
+                    {
+                        if (rawVal.StartsWith("@", StringComparison.Ordinal))
+                        {
+                            sb.Clear();
+                            if (ShellNative.SHLoadIndirectString(rawVal, sb, (uint)sb.Capacity, IntPtr.Zero) == 0 && sb.Length > 0)
+                            {
+                                resolvedName = sb.ToString();
+                            }
+                        }
+                        else
+                        {
+                            resolvedName = rawVal;
+                        }
+                    }
+                }
+
+                _subFolderLocalizedCache[cacheKey] = (writeTime, resolvedName);
+                return resolvedName;
+            }
+            catch
+            {
+                return string.Empty;
+            }
         }
 
         private static Dictionary<string, string> GetOrLoadLocalizedMap(string iniPath)

@@ -144,7 +144,8 @@ namespace FolderPeek.Native
                     }
                 }
 
-                return string.IsNullOrWhiteSpace(target) ? null : target;
+                if (string.IsNullOrWhiteSpace(target)) return null;
+                return Environment.ExpandEnvironmentVariables(target);
             }
             catch
             {

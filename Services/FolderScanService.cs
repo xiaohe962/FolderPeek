@@ -6,43 +6,11 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Windows.Media;
+using FolderPeek.Models;
 using FolderPeek.Native;
 
 namespace FolderPeek.Services
 {
-    public class PeekItemModel
-    {
-        public string FullPath { get; set; } = string.Empty;
-        public string DisplayName { get; set; } = string.Empty;
-        public bool IsDirectory { get; set; }
-        public bool IsEllipsis { get; set; }
-        public ImageSource? Icon { get; set; }
-        public long FileSize { get; set; }
-        public DateTime LastWriteTime { get; set; }
-
-        public string FormattedInfo
-        {
-            get
-            {
-                if (IsEllipsis) return "点击展开完整列表 / 双击打开原文件夹";
-                if (IsDirectory) return $"文件夹 • 修改于 {LastWriteTime:yyyy-MM-dd HH:mm}";
-                return $"{FormatBytes(FileSize)} • 修改于 {LastWriteTime:yyyy-MM-dd HH:mm}";
-            }
-        }
-
-        private static string FormatBytes(long bytes)
-        {
-            if (bytes < 1024) return $"{bytes} B";
-            double kb = bytes / 1024.0;
-            if (kb < 1024) return $"{kb:F1} KB";
-            double mb = kb / 1024.0;
-            if (mb < 1024) return $"{mb:F1} MB";
-            double gb = mb / 1024.0;
-            return $"{gb:F1} GB";
-        }
-    }
-
     public class StrCmpLogicalComparer : IComparer<string?>
     {
         public int Compare(string? x, string? y)
@@ -58,9 +26,9 @@ namespace FolderPeek.Services
     {
         private static readonly StrCmpLogicalComparer _comparer = new();
 
-        private static bool IsOfflineNetworkPath(string folderPath)
+        public static bool IsOfflineNetworkPath(string folderPath, CancellationToken cancellationToken = default)
         {
-            if (string.IsNullOrWhiteSpace(folderPath)) return true;
+            if (string.IsNullOrWhiteSpace(folderPath) || cancellationToken.IsCancellationRequested) return true;
 
             try
             {
@@ -101,7 +69,7 @@ namespace FolderPeek.Services
                     string host = slashIdx > 0 ? uncTarget.Substring(0, slashIdx) : uncTarget;
                     if (string.IsNullOrWhiteSpace(host)) return true;
 
-                    // 放行 WSL2 (Hyper-V Socket)、WebDAV (@SSL / @端口) 与本机环回，严禁误杀
+                    // 放行 WSL2 (Hyper-V Socket)、WebDAV (@SSL / @端口) 与本机环回
                     if (string.Equals(host, "wsl.localhost", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(host, "wsl$", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
@@ -111,16 +79,32 @@ namespace FolderPeek.Services
                         return false;
                     }
 
-                    // 标准 SMB 主机名受严格 350ms 总超时取消令牌控制（含 DNS 解析与连接）
-                    using var cts = new CancellationTokenSource(350);
-                    using var tcp = new TcpClient();
-                    var connectTask = tcp.ConnectAsync(host, 445, cts.Token).AsTask();
-                    _ = connectTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    // 标准 SMB 主机名受严格 350ms 总超时及外部取消令牌控制，确保超时在 finally 释放 TcpClient 并观察异常
+                    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    timeoutCts.CancelAfter(350);
 
-                    var completed = Task.WhenAny(connectTask, Task.Delay(350)).GetAwaiter().GetResult();
-                    if (completed != connectTask || connectTask.IsFaulted || connectTask.IsCanceled || !tcp.Connected)
+                    var tcp = new TcpClient();
+                    Task? connectTask = null;
+                    try
                     {
-                        return true;
+                        connectTask = tcp.ConnectAsync(host, 445, timeoutCts.Token).AsTask();
+                        _ = connectTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+
+                        var delayTask = Task.Delay(350, timeoutCts.Token);
+                        var completed = Task.WhenAny(connectTask, delayTask).GetAwaiter().GetResult();
+
+                        if (completed != connectTask || connectTask.IsFaulted || connectTask.IsCanceled || !tcp.Connected)
+                        {
+                            return true;
+                        }
+                    }
+                    finally
+                    {
+                        tcp.Dispose();
+                        if (connectTask != null && connectTask.IsFaulted)
+                        {
+                            _ = connectTask.Exception;
+                        }
                     }
                 }
             }
@@ -177,7 +161,7 @@ namespace FolderPeek.Services
                 try
                 {
                     if (cancellationToken.IsCancellationRequested) return result;
-                    if (IsOfflineNetworkPath(folderPath)) return result;
+                    if (IsOfflineNetworkPath(folderPath, cancellationToken)) return result;
                     if (cancellationToken.IsCancellationRequested) return result;
                     if (!Directory.Exists(folderPath)) return result;
 
@@ -217,7 +201,6 @@ namespace FolderPeek.Services
                     }
                     catch (UnauthorizedAccessException)
                     {
-                        // 加密或无权限目录静默容错，保留已枚举部分或空返回
                     }
                     catch (IOException)
                     {
@@ -239,9 +222,16 @@ namespace FolderPeek.Services
                     {
                         if (cancellationToken.IsCancellationRequested) return result;
 
-                        var model = CreateItemModel(item.Entry, item.IsDir);
-                        model.Icon = await SafeIconService.GetFileIconAsync(item.Entry.FullName, item.IsDir, cancellationToken);
-                        if (cancellationToken.IsCancellationRequested) return result;
+                        var model = CreateItemModel(item.Entry, item.IsDir, cancellationToken);
+
+                        // 宫格模式下同步预加载最多 8 个图标保障零闪烁首帧呈现；
+                        // 瀑布流全量模式留给虚拟化可视区按需异步加载，防止 2000 项卡顿
+                        if (!loadAll)
+                        {
+                            model.Icon = await SafeIconService.GetFileIconAsync(item.Entry.FullName, item.IsDir, cancellationToken);
+                            if (cancellationToken.IsCancellationRequested) return result;
+                        }
+
                         result.Add(model);
                     }
 
@@ -256,13 +246,7 @@ namespace FolderPeek.Services
                         });
                     }
                 }
-                catch (OperationCanceledException)
-                {
-                }
-                catch (UnauthorizedAccessException)
-                {
-                }
-                catch (IOException)
+                catch (Exception ex) when (ex is OperationCanceledException || ex is UnauthorizedAccessException || ex is IOException)
                 {
                 }
                 catch
@@ -273,7 +257,7 @@ namespace FolderPeek.Services
             });
         }
 
-        private static PeekItemModel CreateItemModel(FileSystemInfo fsi, bool isDir)
+        private static PeekItemModel CreateItemModel(FileSystemInfo fsi, bool isDir, CancellationToken cancellationToken)
         {
             long size = 0;
             DateTime lastWrite = DateTime.MinValue;
@@ -295,7 +279,8 @@ namespace FolderPeek.Services
                 IsDirectory = isDir,
                 IsEllipsis = false,
                 FileSize = size,
-                LastWriteTime = lastWrite
+                LastWriteTime = lastWrite,
+                LoadToken = cancellationToken
             };
         }
     }

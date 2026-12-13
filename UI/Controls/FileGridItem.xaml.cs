@@ -6,8 +6,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Threading;
-using FolderPeek.Services;
+using FolderPeek.Models;
 
 namespace FolderPeek.UI.Controls
 {
@@ -16,25 +15,66 @@ namespace FolderPeek.UI.Controls
         public static readonly DependencyProperty ItemModelProperty =
             DependencyProperty.Register(nameof(ItemModel), typeof(PeekItemModel), typeof(FileGridItem), new PropertyMetadata(null, OnModelChanged));
 
+        public static readonly RoutedEvent ItemHoveredEvent =
+            EventManager.RegisterRoutedEvent(nameof(ItemHovered), RoutingStrategy.Bubble, typeof(RoutedEventHandler), typeof(FileGridItem));
+
+        public static readonly RoutedEvent ItemUnhoveredEvent =
+            EventManager.RegisterRoutedEvent(nameof(ItemUnhovered), RoutingStrategy.Bubble, typeof(RoutedEventHandler), typeof(FileGridItem));
+
+        public static readonly RoutedEvent ItemExecutedEvent =
+            EventManager.RegisterRoutedEvent(nameof(ItemExecuted), RoutingStrategy.Bubble, typeof(RoutedEventHandler), typeof(FileGridItem));
+
+        public static readonly RoutedEvent EllipsisClickedEvent =
+            EventManager.RegisterRoutedEvent(nameof(EllipsisClicked), RoutingStrategy.Bubble, typeof(RoutedEventHandler), typeof(FileGridItem));
+
         public PeekItemModel? ItemModel
         {
             get => (PeekItemModel?)GetValue(ItemModelProperty);
             set => SetValue(ItemModelProperty, value);
         }
 
-        private bool _pendingCloseAfterExecute = false;
-        private DispatcherTimer? _delayedCloseTimer;
+        public event RoutedEventHandler ItemHovered
+        {
+            add => AddHandler(ItemHoveredEvent, value);
+            remove => RemoveHandler(ItemHoveredEvent, value);
+        }
 
-        public event Action<PeekItemModel>? ItemHovered;
-        public event Action? ItemUnhovered;
-        public event Action? ItemExecuted;
-        public event Action? EllipsisClicked;
+        public event RoutedEventHandler ItemUnhovered
+        {
+            add => AddHandler(ItemUnhoveredEvent, value);
+            remove => RemoveHandler(ItemUnhoveredEvent, value);
+        }
+
+        public event RoutedEventHandler ItemExecuted
+        {
+            add => AddHandler(ItemExecutedEvent, value);
+            remove => RemoveHandler(ItemExecutedEvent, value);
+        }
+
+        public event RoutedEventHandler EllipsisClicked
+        {
+            add => AddHandler(EllipsisClickedEvent, value);
+            remove => RemoveHandler(EllipsisClickedEvent, value);
+        }
 
         private static void OnModelChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
         {
-            if (d is FileGridItem item && e.NewValue is PeekItemModel model)
+            if (d is FileGridItem item)
             {
-                item.DataContext = model;
+                item.ItemBorder.Background = Brushes.Transparent;
+
+                if (e.NewValue is PeekItemModel model)
+                {
+                    item.DataContext = model;
+                    item.Visibility = Visibility.Visible;
+                    // 进入可视区绑定时按需异步加载图标，杜绝回收复用引发串图
+                    model.EnsureIconLoadedAsync();
+                }
+                else
+                {
+                    item.DataContext = null;
+                    item.Visibility = Visibility.Collapsed;
+                }
             }
         }
 
@@ -48,14 +88,14 @@ namespace FolderPeek.UI.Controls
             ItemBorder.Background = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255));
             if (ItemModel != null)
             {
-                ItemHovered?.Invoke(ItemModel);
+                RaiseEvent(new RoutedEventArgs(ItemHoveredEvent, this));
             }
         }
 
         private void ItemBorder_MouseLeave(object sender, MouseEventArgs e)
         {
             ItemBorder.Background = Brushes.Transparent;
-            ItemUnhovered?.Invoke();
+            RaiseEvent(new RoutedEventArgs(ItemUnhoveredEvent, this));
         }
 
         private void ItemBorder_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -66,7 +106,8 @@ namespace FolderPeek.UI.Controls
             {
                 if (e.ClickCount == 1)
                 {
-                    EllipsisClicked?.Invoke();
+                    e.Handled = true;
+                    RaiseEvent(new RoutedEventArgs(EllipsisClickedEvent, this));
                 }
                 return;
             }
@@ -87,8 +128,8 @@ namespace FolderPeek.UI.Controls
                     };
                     Process.Start(psi);
 
-                    // 等待 MouseLeftButtonUp 或 40ms 延迟后再隐窗，防止 MouseUp 穿透至底层桌面引发误选或误点击
-                    SchedulePostExecuteClose();
+                    // 通知顶层 PeekWindow 进入“等待 MouseUp / 250ms 兜底”防穿透隐窗状态
+                    RaiseEvent(new RoutedEventArgs(ItemExecutedEvent, this));
                 }
                 catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
                 {
@@ -103,34 +144,7 @@ namespace FolderPeek.UI.Controls
 
         private void ItemBorder_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
         {
-            if (_pendingCloseAfterExecute)
-            {
-                e.Handled = true;
-                CompletePendingClose();
-            }
-        }
-
-        private void SchedulePostExecuteClose()
-        {
-            _pendingCloseAfterExecute = true;
-
-            _delayedCloseTimer?.Stop();
-            _delayedCloseTimer = new DispatcherTimer(DispatcherPriority.Input)
-            {
-                Interval = TimeSpan.FromMilliseconds(40)
-            };
-            _delayedCloseTimer.Tick += (s, args) => CompletePendingClose();
-            _delayedCloseTimer.Start();
-        }
-
-        private void CompletePendingClose()
-        {
-            _delayedCloseTimer?.Stop();
-            _delayedCloseTimer = null;
-
-            if (!_pendingCloseAfterExecute) return;
-            _pendingCloseAfterExecute = false;
-            ItemExecuted?.Invoke();
+            // 留给顶层 PeekWindow.PreviewMouseLeftButtonUp 统一收口防穿透闭合
         }
     }
 }

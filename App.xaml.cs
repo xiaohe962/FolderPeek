@@ -71,9 +71,10 @@ namespace FolderPeek
                 _mouseHook.SetWindowVisibleState(false, Rect.Empty, Rect.Empty, null);
             };
 
-            // 4. 订阅系统锁屏解锁与休眠唤醒事件，自动重挂钩子防静默失效
+            // 4. 订阅系统锁屏解锁、休眠唤醒及显示器拓扑/DPI 热插拔事件
             SystemEvents.SessionSwitch += OnSessionSwitch;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         }
 
         private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
@@ -94,6 +95,15 @@ namespace FolderPeek
             }
         }
 
+        private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                _mouseHook?.InvalidatePendingHover();
+                _peekWindow?.OnDisplaySettingsChanged();
+            });
+        }
+
         private void ReinstallAllHooks()
         {
             _peekWindow?.FadeOutAndClose();
@@ -105,11 +115,13 @@ namespace FolderPeek
         {
             SystemEvents.SessionSwitch -= OnSessionSwitch;
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
 
             _mouseHook?.Dispose();
             _foregroundWatcher?.Dispose();
             _trayManager?.Dispose();
-            StaShellWorker.Instance.Dispose();
+            StaIconWorker.Instance.Dispose();
+            StaThumbnailWorker.Instance.Dispose();
 
             if (_singleInstanceMutex != null)
             {

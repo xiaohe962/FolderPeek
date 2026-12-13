@@ -109,6 +109,12 @@ namespace FolderPeek.Services
                 IntPtr hModule = Win32.GetModuleHandle(curModule?.ModuleName);
                 installedHook = Win32.SetWindowsHookEx(Win32.WH_MOUSE_LL, _proc, hModule, 0);
                 _hHook = installedHook;
+
+                if (installedHook != IntPtr.Zero)
+                {
+                    // 强制系统立即创建线程消息队列，防止后续立即 StopHookThread 时 PostThreadMessage(WM_QUIT) 丢失
+                    Win32.PeekMessage(out _, IntPtr.Zero, 0, 0, Win32.PM_NOREMOVE);
+                }
             }
             catch
             {
@@ -351,7 +357,7 @@ namespace FolderPeek.Services
                                (Win32.GetAsyncKeyState(Win32.VK_RBUTTON) & 0x8000) != 0;
             if (isMouseDown) return true;
 
-            // 2. 前台窗口检查：右键菜单、开始菜单/搜索/控制中心、全屏应用避让
+            // 2. 前台窗口检查：右键菜单、现代系统弹出面板、同屏真全屏应用避让
             IntPtr fgHwnd = Win32.GetForegroundWindow();
             if (fgHwnd != IntPtr.Zero)
             {
@@ -359,20 +365,34 @@ namespace FolderPeek.Services
                 Win32.GetClassName(fgHwnd, sb, 256);
                 string fgClass = sb.ToString();
 
-                if (fgClass == "#32768") return true; // 上下文右键菜单
-                if (fgClass == "Windows.UI.Core.CoreWindow") return true; // Win10/11 开始菜单、搜索框、控制中心
-
-                if (fgClass != "Progman" && fgClass != "WorkerW" && fgClass != "Shell_TrayWnd")
+                if (fgClass == "#32768" ||
+                    fgClass == "Windows.UI.Core.CoreWindow" ||
+                    fgClass == "XamlExplorerHostIslandWindow" ||
+                    fgClass == "TopLevelWindowForOverflowXamlIsland")
                 {
-                    if (Win32.IsWindowVisible(fgHwnd) && Win32.GetWindowRect(fgHwnd, out Win32.RECT fgRect))
+                    return true;
+                }
+
+                if (fgClass != "Progman" &&
+                    fgClass != "WorkerW" &&
+                    fgClass != "Shell_TrayWnd" &&
+                    fgClass != "Shell_SecondaryTrayWnd")
+                {
+                    if (Win32.IsWindowVisible(fgHwnd) &&
+                        !Win32.IsZoomed(fgHwnd) &&
+                        (Win32.GetWindowLongPtr(fgHwnd, Win32.GWL_STYLE).ToInt64() & Win32.WS_CAPTION) != Win32.WS_CAPTION &&
+                        Win32.GetWindowRect(fgHwnd, out Win32.RECT fgRect))
                     {
-                        IntPtr hMon = Win32.MonitorFromWindow(fgHwnd, Win32.MONITOR_DEFAULTTONEAREST);
-                        if (hMon != IntPtr.Zero)
+                        Win32.GetCursorPos(out var curPt);
+                        IntPtr cursorMon = Win32.MonitorFromPoint(curPt, Win32.MONITOR_DEFAULTTONEAREST);
+                        IntPtr fgMon = Win32.MonitorFromWindow(fgHwnd, Win32.MONITOR_DEFAULTTONEAREST);
+
+                        // 仅当前台窗口与当前鼠标光标处于同一显示器时才执行全屏避让
+                        if (fgMon != IntPtr.Zero && fgMon == cursorMon)
                         {
                             var mi = new Win32.MONITORINFO { cbSize = Marshal.SizeOf<Win32.MONITORINFO>() };
-                            if (Win32.GetMonitorInfo(hMon, ref mi))
+                            if (Win32.GetMonitorInfo(fgMon, ref mi))
                             {
-                                // 前台窗口完全覆盖所在显示器完整屏幕物理边界（全屏游戏 / 全屏视频）
                                 if (fgRect.Left <= mi.rcMonitor.Left &&
                                     fgRect.Top <= mi.rcMonitor.Top &&
                                     fgRect.Right >= mi.rcMonitor.Right &&
@@ -442,7 +462,7 @@ namespace FolderPeek.Services
             _ = Task.Run(() =>
             {
                 if (hoverToken.IsCancellationRequested) return;
-                var result = ShellItemResolver.ResolveAtPoint(targetPt);
+                var result = ShellItemResolver.ResolveAtPoint(targetPt, hoverToken);
                 if (hoverToken.IsCancellationRequested) return;
 
                 _uiDispatcher.BeginInvoke(new Action(() =>

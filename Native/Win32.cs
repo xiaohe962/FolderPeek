@@ -22,11 +22,16 @@ namespace FolderPeek.Native
         public const int VK_LBUTTON = 0x01;
         public const int VK_RBUTTON = 0x02;
 
+        public const int GWL_STYLE = -16;
         public const int GWL_EXSTYLE = -20;
+        public const long WS_CAPTION = 0x00C00000L;
         public const int WS_EX_TRANSPARENT = 0x00000020;
         public const int WS_EX_NOACTIVATE = 0x08000000;
         public const int WS_EX_TOPMOST = 0x00000008;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
+
+        public const uint PM_NOREMOVE = 0x0000;
+        public const int FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000;
 
         public const uint GA_ROOT = 2;
         public const uint MONITOR_DEFAULTTONEAREST = 2;
@@ -296,5 +301,22 @@ namespace FolderPeek.Native
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern uint GetPrivateProfileSectionW(string lpAppName, char[] lpReturnedString, uint nSize, string lpFileName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern uint GetPrivateProfileStringW(
+            string lpAppName,
+            string lpKeyName,
+            string lpDefault,
+            StringBuilder lpReturnedString,
+            uint nSize,
+            string lpFileName);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsZoomed(IntPtr hWnd);
     }
 }

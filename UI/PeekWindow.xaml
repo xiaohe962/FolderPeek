@@ -1,6 +1,8 @@
 <Window x:Class="FolderPeek.UI.PeekWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:models="clr-namespace:FolderPeek.Models"
+        xmlns:controls="clr-namespace:FolderPeek.UI.Controls"
         Title="FolderPeek"
         WindowStyle="None"
         AllowsTransparency="False"
@@ -68,7 +70,7 @@
                 <RowDefinition Height="32"/>
             </Grid.RowDefinitions>
 
-            <!-- 1. 宫格容器（3列，按行自适应，顶部对齐） -->
+            <!-- 1. 宫格容器（3列，最多9项，顶部对齐） -->
             <WrapPanel x:Name="GridContainer"
                        Grid.Row="0"
                        Width="246"
@@ -76,20 +78,46 @@
                        HorizontalAlignment="Center"
                        VerticalAlignment="Top"/>
 
-            <!-- 2. 全量瀑布流滚动视图 -->
-            <ScrollViewer x:Name="WaterfallScrollViewer"
+            <!-- 2. 全量瀑布流 3 列虚拟化视图 -->
+            <ItemsControl x:Name="WaterfallItemsControl"
                           Grid.Row="0"
                           Visibility="Collapsed"
-                          VerticalScrollBarVisibility="Auto"
-                          HorizontalScrollBarVisibility="Disabled"
-                          Margin="6,8,2,4">
-                <ScrollViewer.Resources>
-                    <Style TargetType="{x:Type ScrollBar}" BasedOn="{StaticResource SlimScrollBarStyle}"/>
-                </ScrollViewer.Resources>
-                <WrapPanel x:Name="WaterfallContainer"
-                           Width="246"
-                           HorizontalAlignment="Center"/>
-            </ScrollViewer>
+                          Margin="6,8,2,4"
+                          Focusable="False"
+                          VirtualizingPanel.IsVirtualizing="True"
+                          VirtualizingPanel.VirtualizationMode="Recycling"
+                          VirtualizingPanel.ScrollUnit="Pixel"
+                          ScrollViewer.CanContentScroll="True">
+                <ItemsControl.Template>
+                    <ControlTemplate TargetType="{x:Type ItemsControl}">
+                        <ScrollViewer x:Name="WaterfallScrollViewer"
+                                      CanContentScroll="True"
+                                      VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled"
+                                      Focusable="False"
+                                      Padding="0">
+                            <ScrollViewer.Resources>
+                                <Style TargetType="{x:Type ScrollBar}" BasedOn="{StaticResource SlimScrollBarStyle}"/>
+                            </ScrollViewer.Resources>
+                            <ItemsPresenter/>
+                        </ScrollViewer>
+                    </ControlTemplate>
+                </ItemsControl.Template>
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <VirtualizingStackPanel/>
+                    </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate DataType="{x:Type models:ItemRow}">
+                        <StackPanel Orientation="Horizontal" Width="246" HorizontalAlignment="Center">
+                            <controls:FileGridItem ItemModel="{Binding Item0}"/>
+                            <controls:FileGridItem ItemModel="{Binding Item1}"/>
+                            <controls:FileGridItem ItemModel="{Binding Item2}"/>
+                        </StackPanel>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
 
             <!-- 3. 空文件夹提示 -->
             <TextBlock x:Name="EmptyNoticeText"

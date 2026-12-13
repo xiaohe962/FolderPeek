@@ -29,10 +29,10 @@ namespace FolderPeek.Services
 
                 string ext = Path.GetExtension(filePath).ToLowerInvariant();
 
-                // 1. 若为常见图片格式，优先通过 STA 线程提取本地缓存缩略图
+                // 1. 图片缩略图路由至独立 StaThumbnailWorker（隔离损坏媒体/慢速解码组件阻塞常规图标）
                 if (Array.IndexOf(_thumbnailExts, ext) >= 0)
                 {
-                    var thumbnail = await StaShellWorker.Instance.GetThumbnailAsync(filePath, 64, 64, cancellationToken);
+                    var thumbnail = await StaThumbnailWorker.Instance.GetThumbnailAsync(filePath, 64, 64, cancellationToken);
                     if (thumbnail != null || cancellationToken.IsCancellationRequested)
                     {
                         return thumbnail;
@@ -55,8 +55,8 @@ namespace FolderPeek.Services
                     }
                 }
 
-                // 3. 统一调度至专用 STA 线程执行 SHGetFileInfo，防止 MTA 触发第三方 Shell 扩展崩溃或死锁
-                var icon = await StaShellWorker.Instance.GetShellIconAsync(filePath, cancellationToken);
+                // 3. 常规基础图标统一路由至轻快独立 StaIconWorker
+                var icon = await StaIconWorker.Instance.GetShellIconAsync(filePath, cancellationToken);
                 if (icon != null)
                 {
                     if (!isSpecial)
@@ -114,7 +114,7 @@ namespace FolderPeek.Services
                     return cachedCustom.Icon;
                 }
 
-                ImageSource? customIcon = await StaShellWorker.Instance.GetShellIconAsync(folderPath, cancellationToken);
+                ImageSource? customIcon = await StaIconWorker.Instance.GetShellIconAsync(folderPath, cancellationToken);
 
                 if (customIcon == null && !cancellationToken.IsCancellationRequested)
                 {
@@ -134,7 +134,7 @@ namespace FolderPeek.Services
                 return cachedFolder;
             }
 
-            var defaultFolderIcon = await StaShellWorker.Instance.GetShellIconAsync(folderPath, cancellationToken);
+            var defaultFolderIcon = await StaIconWorker.Instance.GetShellIconAsync(folderPath, cancellationToken);
             if (defaultFolderIcon != null)
             {
                 SetBoundedGenericCache("__folder__", defaultFolderIcon);
@@ -209,16 +209,16 @@ namespace FolderPeek.Services
                 string ext = Path.GetExtension(filePath).ToLowerInvariant();
                 if (ext == ".ico" && iconIndex == 0)
                 {
-                    return await StaShellWorker.Instance.GetShellIconAsync(filePath, cancellationToken);
+                    return await StaIconWorker.Instance.GetShellIconAsync(filePath, cancellationToken);
                 }
 
-                var extracted = await StaShellWorker.Instance.ExtractIconExAsync(filePath, iconIndex, cancellationToken);
+                var extracted = await StaIconWorker.Instance.ExtractIconExAsync(filePath, iconIndex, cancellationToken);
                 if (extracted != null || cancellationToken.IsCancellationRequested)
                 {
                     return extracted;
                 }
 
-                return await StaShellWorker.Instance.GetShellIconAsync(filePath, cancellationToken);
+                return await StaIconWorker.Instance.GetShellIconAsync(filePath, cancellationToken);
             }
             catch
             {
