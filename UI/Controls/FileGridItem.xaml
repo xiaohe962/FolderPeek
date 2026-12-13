@@ -19,7 +19,8 @@
             </Grid.RowDefinitions>
 
             <!-- 图标呈现 -->
-            <Image Grid.Row="0"
+            <Image x:Name="ItemIconImage"
+                   Grid.Row="0"
                    Source="{Binding Icon}"
                    Width="32" Height="32"
                    HorizontalAlignment="Center"
@@ -27,7 +28,8 @@
                    RenderOptions.BitmapScalingMode="HighQuality"/>
 
             <!-- 文件名单行截断 -->
-            <TextBlock Grid.Row="1"
+            <TextBlock x:Name="ItemTitleText"
+                       Grid.Row="1"
                        Text="{Binding DisplayName}"
                        Foreground="#EAEAEA"
                        FontSize="11"

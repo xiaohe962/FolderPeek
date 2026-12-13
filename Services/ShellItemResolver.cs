@@ -287,8 +287,8 @@ namespace FolderPeek.Services
                         {
                             foreach (var fi in di.EnumerateFiles("desktop.ini"))
                             {
-                                // 严禁读取带有 FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 的纯云端占位符，防止断网水合卡顿
-                                if (((int)fi.Attributes & Win32.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0)
+                                // 严禁读取带有云端占位属性（RECALL_ON_DATA_ACCESS / RECALL_ON_OPEN）的文件，防止断网水合卡顿
+                                if ((((int)fi.Attributes) & (Win32.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | Win32.FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0)
                                 {
                                     continue;
                                 }

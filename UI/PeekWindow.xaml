@@ -5,6 +5,7 @@
         xmlns:controls="clr-namespace:FolderPeek.UI.Controls"
         Title="FolderPeek"
         WindowStyle="None"
+        WindowStartupLocation="Manual"
         AllowsTransparency="False"
         ShowActivated="False"
         Focusable="False"
@@ -78,7 +79,7 @@
                        HorizontalAlignment="Center"
                        VerticalAlignment="Top"/>
 
-            <!-- 2. 全量瀑布流 3 列虚拟化视图 -->
+            <!-- 2. 全量瀑布流 3 列虚拟化视图（内置 ScrollViewer，禁止外层再套 ScrollViewer） -->
             <ItemsControl x:Name="WaterfallItemsControl"
                           Grid.Row="0"
                           Visibility="Collapsed"
@@ -92,6 +93,9 @@
                     <ControlTemplate TargetType="{x:Type ItemsControl}">
                         <ScrollViewer x:Name="WaterfallScrollViewer"
                                       CanContentScroll="True"
+                                      VirtualizingPanel.IsVirtualizing="True"
+                                      VirtualizingPanel.VirtualizationMode="Recycling"
+                                      VirtualizingPanel.ScrollUnit="Pixel"
                                       VerticalScrollBarVisibility="Auto"
                                       HorizontalScrollBarVisibility="Disabled"
                                       Focusable="False"

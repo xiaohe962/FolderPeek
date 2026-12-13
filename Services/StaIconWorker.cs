@@ -17,6 +17,8 @@ namespace FolderPeek.Services
         private readonly struct IconRequest
         {
             public bool UseExtractIconEx { get; init; }
+            public bool UseFileAttributes { get; init; }
+            public uint FileAttributes { get; init; }
             public string FilePath { get; init; }
             public int IconIndex { get; init; }
         }
@@ -32,9 +34,17 @@ namespace FolderPeek.Services
         {
             return _worker.EnqueueAsync(new IconRequest
             {
-                UseExtractIconEx = false,
-                FilePath = path,
-                IconIndex = 0
+                FilePath = path
+            }, cancellationToken);
+        }
+
+        public Task<BitmapSource?> GetPlaceholderIconByAttributesAsync(string pathOrExt, bool isDirectory, CancellationToken cancellationToken = default)
+        {
+            return _worker.EnqueueAsync(new IconRequest
+            {
+                UseFileAttributes = true,
+                FileAttributes = isDirectory ? Win32.FILE_ATTRIBUTE_DIRECTORY : Win32.FILE_ATTRIBUTE_NORMAL,
+                FilePath = pathOrExt
             }, cancellationToken);
         }
 
@@ -54,19 +64,23 @@ namespace FolderPeek.Services
             {
                 return ExecuteExtractIconEx(req.FilePath, req.IconIndex);
             }
-            return ExecuteShellIcon(req.FilePath);
+            return ExecuteShellIcon(req.FilePath, req.UseFileAttributes, req.FileAttributes);
         }
 
-        private static BitmapSource? ExecuteShellIcon(string path)
+        private static BitmapSource? ExecuteShellIcon(string path, bool useFileAttributes, uint fileAttributes)
         {
             var shinfo = new ShellNative.SHFILEINFO();
             uint flags = ShellNative.SHGFI_ICON | ShellNative.SHGFI_LARGEICON;
+            if (useFileAttributes)
+            {
+                flags |= ShellNative.SHGFI_USEFILEATTRIBUTES;
+            }
 
             try
             {
                 IntPtr res = ShellNative.SHGetFileInfo(
                     path,
-                    0,
+                    useFileAttributes ? fileAttributes : 0,
                     ref shinfo,
                     (uint)Marshal.SizeOf(shinfo),
                     flags);

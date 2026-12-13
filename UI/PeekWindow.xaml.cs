@@ -47,9 +47,9 @@ namespace FolderPeek.UI
         public PeekWindow()
         {
             InitializeComponent();
+            WindowStartupLocation = WindowStartupLocation.Manual;
             Loaded += (s, e) => ApplyDwmBackdrop();
 
-            // 监听冒泡路由事件（同时覆盖宫格模式与虚拟化复用行模板中的 FileGridItem）
             AddHandler(FileGridItem.ItemHoveredEvent, new RoutedEventHandler((s, e) =>
             {
                 if (e.OriginalSource is FileGridItem item && item.ItemModel != null)
@@ -58,10 +58,14 @@ namespace FolderPeek.UI
                 }
             }));
             AddHandler(FileGridItem.ItemUnhoveredEvent, new RoutedEventHandler((s, e) => OnItemUnhovered()));
-            AddHandler(FileGridItem.ItemExecutedEvent, new RoutedEventHandler((s, e) => RequestCloseAfterLaunch()));
             AddHandler(FileGridItem.EllipsisClickedEvent, new RoutedEventHandler((s, e) => ExpandWaterfall()));
 
             PreviewMouseLeftButtonUp += PeekWindow_PreviewMouseLeftButtonUp;
+        }
+
+        public void RefreshDwmBackdrop()
+        {
+            ApplyDwmBackdrop();
         }
 
         protected override void OnSourceInitialized(EventArgs e)
@@ -188,6 +192,11 @@ namespace FolderPeek.UI
                 return new IntPtr(1);
             }
 
+            if (msg == Win32.WM_DWMCOMPOSITIONCHANGED)
+            {
+                ApplyDwmBackdrop();
+            }
+
             if (msg == Win32.WM_MOUSEACTIVATE)
             {
                 handled = true;
@@ -216,6 +225,8 @@ namespace FolderPeek.UI
 
         public async void ShowForTarget(DesktopTargetInfo target)
         {
+            StopDelayedCloseTimer();
+
             long seq = ++_showSequence;
             _currentTarget = target;
             _isExpandingWaterfall = false;
@@ -224,7 +235,18 @@ namespace FolderPeek.UI
             var items = await FolderScanService.ScanPreviewItemsAsync(target.FolderPath, false, target.CancellationToken);
             if (seq != _showSequence || target.CancellationToken.IsCancellationRequested) return;
 
-            // 2. 彻底解除 Height 上附着的一切动画时钟
+            // 2. 异步扫描与图标预加载结束后二次校验瞬时物理光标，防止鼠标移走后弹出“幽灵浮窗”死锁
+            Win32.GetCursorPos(out Win32.POINT curPt);
+            var curPoint = new Point(curPt.X, curPt.Y);
+            bool stillInTarget = target.PhysicalBoundingRect.Contains(curPoint) ||
+                                 (IsVisible && !_currentWindowPhysicalRect.IsEmpty && _currentWindowPhysicalRect.Contains(curPoint));
+            if (!IsStillValidOrInSafeHull(stillInTarget, target.PhysicalBoundingRect, curPoint))
+            {
+                FadeOutAndClose();
+                return;
+            }
+
+            // 3. 彻底解除 Height 上附着的一切动画时钟
             BeginAnimation(HeightProperty, null);
             ResetViews();
 
@@ -252,7 +274,7 @@ namespace FolderPeek.UI
                 InfoBarText.Text = $"{target.FolderName} (共 {items.Count} 项)";
             }
 
-            // 3. 多屏异构 DPI 物理像素换算与安全钳位
+            // 4. 多屏异构 DPI 物理像素换算与安全钳位
             Point centerPt = new Point(
                 target.PhysicalBoundingRect.Left + target.PhysicalBoundingRect.Width / 2.0,
                 target.PhysicalBoundingRect.Top + target.PhysicalBoundingRect.Height / 2.0);
@@ -267,10 +289,10 @@ namespace FolderPeek.UI
             var placement = DpiHelper.CalculatePopupPlacement(folderDipRect, targetWidth, targetHeight, monInfo, 8.0);
             _isFlippedUpward = placement.IsFlippedUpward;
 
-            // 4. 位置与尺寸权责分离：物理位置完全由 SetWindowPos 控制（绝不赋值 this.Left / this.Top）
-            // 仅在 !IsVisible 时传 SWP_HIDEWINDOW，已显示时仅用 SWP_NOACTIVATE 直接平移
+            // 5. 干净的两步 SetWindowPos 定位（严禁赋值 this.Left / this.Top）：
+            // 第一步：迁入目标显示器并放行 WM_DPICHANGED 更新 HwndTarget 渲染矩阵
             var hwnd = new WindowInteropHelper(this).EnsureHandle();
-            uint swpFlags = Win32.SWP_NOACTIVATE | (!IsVisible ? Win32.SWP_HIDEWINDOW : 0u);
+            uint hideFlag = !IsVisible ? Win32.SWP_HIDEWINDOW : 0u;
             Win32.SetWindowPos(
                 hwnd,
                 Win32.HWND_TOPMOST,
@@ -278,19 +300,28 @@ namespace FolderPeek.UI
                 placement.PhysY,
                 placement.PhysWidth,
                 placement.PhysHeight,
-                swpFlags);
+                Win32.SWP_NOACTIVATE | hideFlag);
 
-            // 仅赋值目标屏逻辑 DIP 尺寸
+            // 更新目标屏逻辑 DIP 尺寸并完成同步排版
             Width = targetWidth;
             Height = targetHeight;
-
-            // 5. 四道零白闪防线之 3 & 4：保持 Opacity=1.0 并清除残留时钟，先 UpdateLayout 再 Show
             BeginAnimation(OpacityProperty, null);
             Opacity = 1.0;
             UpdateLayout();
+
+            // 第二步：Show() 前再次 SetWindowPos 钉死物理坐标与尺寸，防止首帧飞偏或 WM_DPICHANGED 二次覆盖
+            Win32.SetWindowPos(
+                hwnd,
+                Win32.HWND_TOPMOST,
+                placement.PhysX,
+                placement.PhysY,
+                placement.PhysWidth,
+                placement.PhysHeight,
+                Win32.SWP_NOACTIVATE | (!IsVisible ? Win32.SWP_HIDEWINDOW : 0u));
+
             Show();
 
-            // 6. 读取并传递真实物理像素矩形给鼠标钩子
+            // 6. 读取并回传真实物理像素矩形给 MouseHookService
             var finalPhysicalRect = new Rect(placement.PhysX, placement.PhysY, placement.PhysWidth, placement.PhysHeight);
             if (Win32.GetWindowRect(hwnd, out Win32.RECT actualRect) && actualRect.Width > 10 && actualRect.Height > 10)
             {
@@ -298,6 +329,18 @@ namespace FolderPeek.UI
             }
             _currentWindowPhysicalRect = finalPhysicalRect;
             WindowPositioned?.Invoke(target, finalPhysicalRect);
+        }
+
+        private bool IsStillValidOrInSafeHull(bool alreadyValid, Rect targetIconRect, Point curPoint)
+        {
+            if (alreadyValid) return true;
+            if (IsVisible && !_currentWindowPhysicalRect.IsEmpty && targetIconRect.Width > 5)
+            {
+                var hull = Rect.Union(targetIconRect, _currentWindowPhysicalRect);
+                hull.Inflate(6.0, 6.0);
+                return hull.Contains(curPoint);
+            }
+            return false;
         }
 
         private void PopulateGrid(List<PeekItemModel> items)
@@ -327,92 +370,102 @@ namespace FolderPeek.UI
             if (_isExpandingWaterfall || _currentTarget == null) return;
             _isExpandingWaterfall = true;
 
-            var targetSnapshot = _currentTarget;
-            var allItems = await FolderScanService.ScanPreviewItemsAsync(targetSnapshot.FolderPath, true, targetSnapshot.CancellationToken);
-            if (_currentTarget != targetSnapshot || targetSnapshot.CancellationToken.IsCancellationRequested) return;
-
-            // 瀑布流按 3 列行模型（ItemRow）分组绑定到虚拟化 ItemsControl
-            var rows = new List<ItemRow>((allItems.Count + 2) / 3);
-            for (int i = 0; i < allItems.Count; i += 3)
+            try
             {
-                rows.Add(new ItemRow
+                var targetSnapshot = _currentTarget;
+                var allItems = await FolderScanService.ScanPreviewItemsAsync(targetSnapshot.FolderPath, true, targetSnapshot.CancellationToken);
+                if (_currentTarget != targetSnapshot || targetSnapshot.CancellationToken.IsCancellationRequested)
                 {
-                    Item0 = allItems[i],
-                    Item1 = i + 1 < allItems.Count ? allItems[i + 1] : null,
-                    Item2 = i + 2 < allItems.Count ? allItems[i + 2] : null
-                });
-            }
-
-            WaterfallItemsControl.ItemsSource = rows;
-            GridContainer.Visibility = Visibility.Collapsed;
-            WaterfallItemsControl.Visibility = Visibility.Visible;
-            GetWaterfallScrollViewer()?.ScrollToVerticalOffset(0);
-
-            double targetWidth = 276;
-            double targetHeight = Math.Min(350, Math.Max(124, rows.Count * 74 + 50));
-
-            var hwnd = new WindowInteropHelper(this).Handle;
-            var curRect = _currentWindowPhysicalRect;
-            if (hwnd != IntPtr.Zero && Win32.GetWindowRect(hwnd, out Win32.RECT winRect) && winRect.Width > 10)
-            {
-                curRect = new Rect(winRect.Left, winRect.Top, winRect.Width, winRect.Height);
-            }
-
-            int physX = (int)Math.Round(curRect.Left);
-            int currentPhysY = (int)Math.Round(curRect.Top);
-            int anchorBottomPhysY = (int)Math.Round(curRect.Bottom);
-            int targetPhysW = Math.Max(1, (int)Math.Round(targetWidth * _dpiScaleX));
-            int targetPhysH = Math.Max(1, (int)Math.Round(targetHeight * _dpiScaleY));
-
-            int marginPhys = (int)Math.Round(4.0 * _dpiScaleY);
-            int workTop = (int)Math.Round(_currentMonitorWorkAreaPhysical.Top);
-            int workBottom = (int)Math.Round(_currentMonitorWorkAreaPhysical.Bottom);
-
-            int newPhysY;
-            if (_isFlippedUpward)
-            {
-                // 向上翻转：固定底部锚点，不越过工作区顶部
-                newPhysY = anchorBottomPhysY - targetPhysH;
-                if (workBottom > workTop && newPhysY < workTop + marginPhys)
-                {
-                    newPhysY = workTop + marginPhys;
+                    _isExpandingWaterfall = false;
+                    return;
                 }
-            }
-            else
-            {
-                // 向下展开：校验工作区底边，溢出则自动上推防止盖住任务栏
-                newPhysY = currentPhysY;
-                if (workBottom > workTop && newPhysY + targetPhysH > workBottom - marginPhys)
+
+                // 按每 3 项分组构建 ItemRow 行模型列表
+                var rows = new List<ItemRow>((allItems.Count + 2) / 3);
+                for (int i = 0; i < allItems.Count; i += 3)
                 {
-                    newPhysY = Math.Max(workTop + marginPhys, workBottom - marginPhys - targetPhysH);
+                    rows.Add(new ItemRow
+                    {
+                        Item0 = allItems[i],
+                        Item1 = i + 1 < allItems.Count ? allItems[i + 1] : null,
+                        Item2 = i + 2 < allItems.Count ? allItems[i + 2] : null
+                    });
                 }
-            }
 
-            // 单步原子 SetWindowPos 一步落位（无高度渐变动画抖动），随后更新逻辑尺寸与同步真实物理安全区
-            if (hwnd != IntPtr.Zero)
+                // 严格时序：先绑定 ItemsSource，再切换面板可见性，确保 VirtualizingStackPanel 获取有效 ViewportHeight
+                WaterfallItemsControl.ItemsSource = rows;
+                GridContainer.Visibility = Visibility.Collapsed;
+                WaterfallItemsControl.Visibility = Visibility.Visible;
+
+                double targetWidth = 276;
+                double targetHeight = Math.Min(350, Math.Max(124, rows.Count * 74 + 50));
+
+                var hwnd = new WindowInteropHelper(this).Handle;
+                var curRect = _currentWindowPhysicalRect;
+                if (hwnd != IntPtr.Zero && Win32.GetWindowRect(hwnd, out Win32.RECT winRect) && winRect.Width > 10)
+                {
+                    curRect = new Rect(winRect.Left, winRect.Top, winRect.Width, winRect.Height);
+                }
+
+                int physX = (int)Math.Round(curRect.Left);
+                int currentPhysY = (int)Math.Round(curRect.Top);
+                int anchorBottomPhysY = (int)Math.Round(curRect.Bottom);
+                int targetPhysW = Math.Max(1, (int)Math.Round(targetWidth * _dpiScaleX));
+                int targetPhysH = Math.Max(1, (int)Math.Round(targetHeight * _dpiScaleY));
+
+                int marginPhys = (int)Math.Round(4.0 * _dpiScaleY);
+                int workTop = (int)Math.Round(_currentMonitorWorkAreaPhysical.Top);
+                int workBottom = (int)Math.Round(_currentMonitorWorkAreaPhysical.Bottom);
+
+                int newPhysY;
+                if (_isFlippedUpward)
+                {
+                    newPhysY = anchorBottomPhysY - targetPhysH;
+                    if (workBottom > workTop && newPhysY < workTop + marginPhys)
+                    {
+                        newPhysY = workTop + marginPhys;
+                    }
+                }
+                else
+                {
+                    newPhysY = currentPhysY;
+                    if (workBottom > workTop && newPhysY + targetPhysH > workBottom - marginPhys)
+                    {
+                        newPhysY = Math.Max(workTop + marginPhys, workBottom - marginPhys - targetPhysH);
+                    }
+                }
+
+                // 单步原子 SetWindowPos 一步落位并同步逻辑尺寸与排版
+                if (hwnd != IntPtr.Zero)
+                {
+                    Win32.SetWindowPos(
+                        hwnd,
+                        Win32.HWND_TOPMOST,
+                        physX,
+                        newPhysY,
+                        targetPhysW,
+                        targetPhysH,
+                        Win32.SWP_NOACTIVATE);
+                }
+
+                Width = targetWidth;
+                Height = targetHeight;
+                UpdateLayout();
+                GetWaterfallScrollViewer()?.ScrollToVerticalOffset(0);
+
+                var expandedPhysicalRect = new Rect(physX, newPhysY, targetPhysW, targetPhysH);
+                if (hwnd != IntPtr.Zero && Win32.GetWindowRect(hwnd, out Win32.RECT actualRect) && actualRect.Width > 10)
+                {
+                    expandedPhysicalRect = new Rect(actualRect.Left, actualRect.Top, actualRect.Width, actualRect.Height);
+                }
+
+                _currentWindowPhysicalRect = expandedPhysicalRect;
+                WindowPositioned?.Invoke(targetSnapshot, expandedPhysicalRect);
+            }
+            catch
             {
-                Win32.SetWindowPos(
-                    hwnd,
-                    Win32.HWND_TOPMOST,
-                    physX,
-                    newPhysY,
-                    targetPhysW,
-                    targetPhysH,
-                    Win32.SWP_NOACTIVATE);
+                _isExpandingWaterfall = false;
             }
-
-            Width = targetWidth;
-            Height = targetHeight;
-            UpdateLayout();
-
-            var expandedPhysicalRect = new Rect(physX, newPhysY, targetPhysW, targetPhysH);
-            if (hwnd != IntPtr.Zero && Win32.GetWindowRect(hwnd, out Win32.RECT actualRect) && actualRect.Width > 10)
-            {
-                expandedPhysicalRect = new Rect(actualRect.Left, actualRect.Top, actualRect.Width, actualRect.Height);
-            }
-
-            _currentWindowPhysicalRect = expandedPhysicalRect;
-            WindowPositioned?.Invoke(targetSnapshot, expandedPhysicalRect);
         }
 
         public void OnDisplaySettingsChanged()
@@ -424,12 +477,17 @@ namespace FolderPeek.UI
         public void FadeOutAndClose()
         {
             ++_showSequence;
-            _delayedCloseTimer?.Stop();
-            _delayedCloseTimer = null;
-            _pendingCloseAfterClick = false;
+            StopDelayedCloseTimer();
             Hide();
             ResetViews();
             WindowClosed?.Invoke();
+        }
+
+        private void StopDelayedCloseTimer()
+        {
+            _delayedCloseTimer?.Stop();
+            _delayedCloseTimer = null;
+            _pendingCloseAfterClick = false;
         }
 
         private void ResetViews()
@@ -444,6 +502,57 @@ namespace FolderPeek.UI
             GridContainer.Visibility = Visibility.Collapsed;
             WaterfallItemsControl.Visibility = Visibility.Collapsed;
             EmptyNoticeText.Visibility = Visibility.Collapsed;
+        }
+
+        /// <summary>
+        /// 突破 WS_EX_NOACTIVATE 前景锁拉起目标文件或文件夹，并在启动后延迟防穿透隐窗
+        /// </summary>
+        public void LaunchTargetWithForegroundGrant(string fullPath, string workingDirectory)
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            IntPtr origExStyle = IntPtr.Zero;
+            bool styleTemporarilyModified = false;
+
+            try
+            {
+                Win32.AllowSetForegroundWindow(Win32.ASFW_ANY);
+
+                if (hwnd != IntPtr.Zero)
+                {
+                    origExStyle = Win32.GetWindowLongPtr(hwnd, Win32.GWL_EXSTYLE);
+                    long tempEx = origExStyle.ToInt64() & ~Win32.WS_EX_NOACTIVATE;
+                    if (tempEx != origExStyle.ToInt64())
+                    {
+                        Win32.SetWindowLongPtr(hwnd, Win32.GWL_EXSTYLE, new IntPtr(tempEx));
+                        styleTemporarilyModified = true;
+                    }
+                    Win32.SetForegroundWindow(hwnd);
+                    Win32.AllowSetForegroundWindow(Win32.ASFW_ANY);
+                }
+
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = fullPath,
+                    UseShellExecute = true,
+                    WorkingDirectory = workingDirectory
+                });
+
+                RequestCloseAfterLaunch();
+            }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+            {
+                // 用户取消 UAC 提权（ERROR_CANCELLED = 1223），静默忽略
+            }
+            catch
+            {
+            }
+            finally
+            {
+                if (styleTemporarilyModified && hwnd != IntPtr.Zero)
+                {
+                    Win32.SetWindowLongPtr(hwnd, Win32.GWL_EXSTYLE, origExStyle);
+                }
+            }
         }
 
         private void RequestCloseAfterLaunch()
@@ -469,11 +578,7 @@ namespace FolderPeek.UI
 
         private void CompletePendingClose()
         {
-            _delayedCloseTimer?.Stop();
-            _delayedCloseTimer = null;
-
-            if (!_pendingCloseAfterClick) return;
-            _pendingCloseAfterClick = false;
+            StopDelayedCloseTimer();
             FadeOutAndClose();
         }
 
@@ -482,21 +587,7 @@ namespace FolderPeek.UI
             if (_currentTarget != null)
             {
                 e.Handled = true;
-                try
-                {
-                    Process.Start(new ProcessStartInfo
-                    {
-                        FileName = _currentTarget.FolderPath,
-                        UseShellExecute = true
-                    });
-
-                    RequestCloseAfterLaunch();
-                }
-                catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
-                {
-                    // 用户取消 UAC 提权（ERROR_CANCELLED）静默忽略
-                }
-                catch { }
+                LaunchTargetWithForegroundGrant(_currentTarget.FolderPath, _currentTarget.FolderPath);
             }
         }
 

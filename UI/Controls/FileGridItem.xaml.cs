@@ -1,6 +1,4 @@
 using System;
-using System.ComponentModel;
-using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -20,9 +18,6 @@ namespace FolderPeek.UI.Controls
 
         public static readonly RoutedEvent ItemUnhoveredEvent =
             EventManager.RegisterRoutedEvent(nameof(ItemUnhovered), RoutingStrategy.Bubble, typeof(RoutedEventHandler), typeof(FileGridItem));
-
-        public static readonly RoutedEvent ItemExecutedEvent =
-            EventManager.RegisterRoutedEvent(nameof(ItemExecuted), RoutingStrategy.Bubble, typeof(RoutedEventHandler), typeof(FileGridItem));
 
         public static readonly RoutedEvent EllipsisClickedEvent =
             EventManager.RegisterRoutedEvent(nameof(EllipsisClicked), RoutingStrategy.Bubble, typeof(RoutedEventHandler), typeof(FileGridItem));
@@ -45,12 +40,6 @@ namespace FolderPeek.UI.Controls
             remove => RemoveHandler(ItemUnhoveredEvent, value);
         }
 
-        public event RoutedEventHandler ItemExecuted
-        {
-            add => AddHandler(ItemExecutedEvent, value);
-            remove => RemoveHandler(ItemExecutedEvent, value);
-        }
-
         public event RoutedEventHandler EllipsisClicked
         {
             add => AddHandler(EllipsisClickedEvent, value);
@@ -61,18 +50,26 @@ namespace FolderPeek.UI.Controls
         {
             if (d is FileGridItem item)
             {
+                // 容器回收复用解绑旧模型时，若旧项尚未加载完成则立刻取消其按项 CTS，防止快速滚动队列雪崩
+                if (e.OldValue is PeekItemModel oldModel && !ReferenceEquals(oldModel, e.NewValue) && oldModel.Icon == null)
+                {
+                    oldModel.CancelPendingIconLoad();
+                }
+
                 item.ItemBorder.Background = Brushes.Transparent;
 
                 if (e.NewValue is PeekItemModel model)
                 {
-                    item.DataContext = model;
+                    // 仅改变内部 ItemBorder 的 DataContext，绝不覆盖 UserControl 自身的 DataContext
+                    // 否则会破坏 DataTemplate 中 ItemModel="{Binding Item0}" 的源上下文引发二次置空折叠！
+                    item.ItemBorder.DataContext = model;
                     item.Visibility = Visibility.Visible;
-                    // 进入可视区绑定时按需异步加载图标，杜绝回收复用引发串图
+                    item.Opacity = 1.0;
                     model.EnsureIconLoadedAsync();
                 }
                 else
                 {
-                    item.DataContext = null;
+                    item.ItemBorder.DataContext = null;
                     item.Visibility = Visibility.Collapsed;
                 }
             }
@@ -81,6 +78,8 @@ namespace FolderPeek.UI.Controls
         public FileGridItem()
         {
             InitializeComponent();
+            Visibility = Visibility.Visible;
+            Opacity = 1.0;
         }
 
         private void ItemBorder_MouseEnter(object sender, MouseEventArgs e)
@@ -112,39 +111,24 @@ namespace FolderPeek.UI.Controls
                 return;
             }
 
-            // 双击执行
+            // 双击执行：委托顶层 PeekWindow 突破前台锁拉起目标进程并执行防穿透隐窗
             if (e.ClickCount == 2)
             {
                 e.Handled = true;
-                try
-                {
-                    var psi = new ProcessStartInfo
-                    {
-                        FileName = ItemModel.FullPath,
-                        UseShellExecute = true,
-                        WorkingDirectory = ItemModel.IsDirectory
-                            ? ItemModel.FullPath
-                            : (Path.GetDirectoryName(ItemModel.FullPath) ?? string.Empty)
-                    };
-                    Process.Start(psi);
+                string workingDir = ItemModel.IsDirectory
+                    ? ItemModel.FullPath
+                    : (Path.GetDirectoryName(ItemModel.FullPath) ?? string.Empty);
 
-                    // 通知顶层 PeekWindow 进入“等待 MouseUp / 250ms 兜底”防穿透隐窗状态
-                    RaiseEvent(new RoutedEventArgs(ItemExecutedEvent, this));
-                }
-                catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+                if (Window.GetWindow(this) is PeekWindow peekWindow)
                 {
-                    // 用户在 UAC 弹窗主动取消（ERROR_CANCELLED = 1223），静默忽略
-                }
-                catch
-                {
-                    // 其他不可启动异常静默防崩溃
+                    peekWindow.LaunchTargetWithForegroundGrant(ItemModel.FullPath, workingDir);
                 }
             }
         }
 
         private void ItemBorder_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
         {
-            // 留给顶层 PeekWindow.PreviewMouseLeftButtonUp 统一收口防穿透闭合
+            // 由顶层 PeekWindow.PreviewMouseLeftButtonUp 统一闭合防穿透
         }
     }
 }

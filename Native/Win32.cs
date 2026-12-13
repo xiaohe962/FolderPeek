@@ -10,12 +10,15 @@ namespace FolderPeek.Native
         public const int WH_MOUSE_LL = 14;
         public const int WM_MOUSEMOVE = 0x0200;
         public const int WM_LBUTTONDOWN = 0x0201;
+        public const int WM_LBUTTONUP = 0x0202;
         public const int WM_RBUTTONDOWN = 0x0204;
         public const int WM_MOUSEWHEEL = 0x020A;
         public const int WM_MOUSEACTIVATE = 0x0021;
         public const int MA_NOACTIVATE = 3;
         public const int WM_ERASEBKGND = 0x0014;
+        public const int WM_DWMCOMPOSITIONCHANGED = 0x031E;
         public const int WM_QUIT = 0x0012;
+        public const int ASFW_ANY = -1;
         public const int GCLP_HBRBACKGROUND = -10;
         public const int NULL_BRUSH = 5;
 
@@ -31,6 +34,9 @@ namespace FolderPeek.Native
         public const int WS_EX_TOOLWINDOW = 0x00000080;
 
         public const uint PM_NOREMOVE = 0x0000;
+        public const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+        public const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
+        public const int FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x00040000;
         public const int FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000;
 
         public const uint GA_ROOT = 2;
@@ -318,5 +324,13 @@ namespace FolderPeek.Native
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool IsZoomed(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
     }
 }

@@ -83,7 +83,15 @@ namespace FolderPeek
 
             if (e.Reason == SessionSwitchReason.SessionUnlock)
             {
-                Dispatcher.BeginInvoke(ReinstallAllHooks);
+                Dispatcher.BeginInvoke(() =>
+                {
+                    _peekWindow?.RefreshDwmBackdrop();
+                    ReinstallAllHooks();
+                });
+            }
+            else if (e.Reason == SessionSwitchReason.ConsoleConnect || e.Reason == SessionSwitchReason.RemoteConnect)
+            {
+                Dispatcher.BeginInvoke(() => _peekWindow?.RefreshDwmBackdrop());
             }
         }
 

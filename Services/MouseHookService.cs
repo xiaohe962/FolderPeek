@@ -295,6 +295,12 @@ namespace FolderPeek.Services
                     var clickPt = new Point(hookStruct.pt.X, hookStruct.pt.Y);
                     _uiDispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() => HandleMouseDown(clickPt)));
                 }
+                else if (msg == Win32.WM_LBUTTONUP)
+                {
+                    var hookStruct = Marshal.PtrToStructure<Win32.MSLLHOOKSTRUCT>(lParam);
+                    var upPt = new Point(hookStruct.pt.X, hookStruct.pt.Y);
+                    _uiDispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() => HandleLeftButtonUp(upPt)));
+                }
             }
 
             return Win32.CallNextHookEx(_hHook, nCode, wParam, lParam);
@@ -318,10 +324,15 @@ namespace FolderPeek.Services
                 return;
             }
 
-            // 2. 若窗口可见但光标位于桌面图标与窗口之间（安全凸包内），暂停退出倒计时
+            // 2. 若窗口可见但光标位于桌面图标与窗口之间（安全凸包内），暂停退出倒计时；
+            // 若已移出凸包但鼠标左键正处于按住状态（如拖拽 4px 滚动条偏出边界），暂缓启动宽限计时器
             if (_isWindowVisible && !_activeSafeHull.IsEmpty)
             {
                 if (_activeSafeHull.Contains(currentPt))
+                {
+                    _exitGraceTimer.Stop();
+                }
+                else if ((Win32.GetAsyncKeyState(Win32.VK_LBUTTON) & 0x8000) != 0)
                 {
                     _exitGraceTimer.Stop();
                 }
@@ -350,6 +361,16 @@ namespace FolderPeek.Services
             }
         }
 
+        private void HandleLeftButtonUp(Point upPt)
+        {
+            if (!_isEnabled || !_isWindowVisible || _activeSafeHull.IsEmpty) return;
+
+            if (!_activeSafeHull.Contains(upPt) && !_exitGraceTimer.IsEnabled)
+            {
+                _exitGraceTimer.Start();
+            }
+        }
+
         private static bool ShouldSuppressHover()
         {
             // 1. 拖拽与框选抑制
@@ -366,6 +387,7 @@ namespace FolderPeek.Services
                 string fgClass = sb.ToString();
 
                 if (fgClass == "#32768" ||
+                    fgClass == "Xaml_WindowedPopupClass" ||
                     fgClass == "Windows.UI.Core.CoreWindow" ||
                     fgClass == "XamlExplorerHostIslandWindow" ||
                     fgClass == "TopLevelWindowForOverflowXamlIsland")
@@ -479,8 +501,8 @@ namespace FolderPeek.Services
 
                     if (result == null || !result.PhysicalBoundingRect.Contains(curPoint))
                     {
-                        // 新目标未命中有效文件夹或光标已离开该图标，若旧浮窗仍在显示则立即隐藏
-                        if (_isWindowVisible)
+                        // 保护 8 DIP 安全间隙停顿：仅当物理光标已位于 _activeSafeHull 外部时才调用 CloseActiveWindow()
+                        if (_isWindowVisible && (_activeSafeHull.IsEmpty || !_activeSafeHull.Contains(curPoint)))
                         {
                             CloseActiveWindow();
                         }

@@ -4,6 +4,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Media;
+using FolderPeek.Native;
 
 namespace FolderPeek.Services
 {
@@ -16,7 +17,16 @@ namespace FolderPeek.Services
 
         private static readonly string[] _thumbnailExts = { ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".ico" };
 
-        public static async Task<ImageSource?> GetFileIconAsync(string filePath, bool isDirectory, CancellationToken cancellationToken = default)
+        private static bool IsCloudPlaceholderAttr(FileAttributes attr)
+        {
+            return (((int)attr) & (Win32.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | Win32.FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0;
+        }
+
+        public static async Task<ImageSource?> GetFileIconAsync(
+            string filePath,
+            bool isDirectory,
+            bool isCloudPlaceholder = false,
+            CancellationToken cancellationToken = default)
         {
             if (cancellationToken.IsCancellationRequested) return null;
 
@@ -24,12 +34,30 @@ namespace FolderPeek.Services
             {
                 if (isDirectory)
                 {
-                    return await GetFolderIconAsync(filePath, cancellationToken);
+                    return await GetFolderIconAsync(filePath, isCloudPlaceholder, cancellationToken);
                 }
 
                 string ext = Path.GetExtension(filePath).ToLowerInvariant();
 
-                // 1. 图片缩略图路由至独立 StaThumbnailWorker（隔离损坏媒体/慢速解码组件阻塞常规图标）
+                // 0. 云端占位文件（OneDrive 仅联机）：严禁访问物理实体或提取缩略图，强制使用 SHGFI_USEFILEATTRIBUTES
+                if (isCloudPlaceholder)
+                {
+                    string cacheKey = string.IsNullOrEmpty(ext) ? "__generic_file__" : ext;
+                    if (_genericExtCache.TryGetValue(cacheKey, out var cachedPlaceholderIcon))
+                    {
+                        return cachedPlaceholderIcon;
+                    }
+
+                    string queryName = string.IsNullOrEmpty(ext) ? Path.GetFileName(filePath) : ("placeholder" + ext);
+                    var attrIcon = await StaIconWorker.Instance.GetPlaceholderIconByAttributesAsync(queryName, false, cancellationToken);
+                    if (attrIcon != null)
+                    {
+                        SetBoundedGenericCache(cacheKey, attrIcon);
+                    }
+                    return attrIcon;
+                }
+
+                // 1. 图片缩略图路由至独立 StaThumbnailWorker
                 if (Array.IndexOf(_thumbnailExts, ext) >= 0)
                 {
                     var thumbnail = await StaThumbnailWorker.Instance.GetThumbnailAsync(filePath, 64, 64, cancellationToken);
@@ -76,8 +104,26 @@ namespace FolderPeek.Services
             }
         }
 
-        private static async Task<ImageSource?> GetFolderIconAsync(string folderPath, CancellationToken cancellationToken)
+        private static async Task<ImageSource?> GetFolderIconAsync(
+            string folderPath,
+            bool isCloudPlaceholder,
+            CancellationToken cancellationToken)
         {
+            if (isCloudPlaceholder)
+            {
+                if (_genericExtCache.TryGetValue("__folder__", out var cachedFolderPlaceholder))
+                {
+                    return cachedFolderPlaceholder;
+                }
+
+                var attrFolderIcon = await StaIconWorker.Instance.GetPlaceholderIconByAttributesAsync("folder", true, cancellationToken);
+                if (attrFolderIcon != null)
+                {
+                    SetBoundedGenericCache("__folder__", attrFolderIcon);
+                }
+                return attrFolderIcon;
+            }
+
             bool hasCustomSettings = false;
             long desktopIniTicks = 0;
             DateTime timeStamp = DateTime.MinValue;
@@ -85,11 +131,16 @@ namespace FolderPeek.Services
             try
             {
                 string iniPath = Path.Combine(folderPath, "desktop.ini");
-                if (File.Exists(iniPath))
+                var iniInfo = new FileInfo(iniPath);
+                if (iniInfo.Exists)
                 {
-                    hasCustomSettings = true;
-                    timeStamp = File.GetLastWriteTimeUtc(iniPath);
-                    desktopIniTicks = timeStamp.Ticks;
+                    // 若 desktop.ini 本身是仅联机云端占位符，跳过读取避免触发静默下载
+                    if (!IsCloudPlaceholderAttr(iniInfo.Attributes))
+                    {
+                        hasCustomSettings = true;
+                        timeStamp = iniInfo.LastWriteTimeUtc;
+                        desktopIniTicks = timeStamp.Ticks;
+                    }
                 }
                 else
                 {
@@ -147,7 +198,8 @@ namespace FolderPeek.Services
             try
             {
                 string iniPath = Path.Combine(folderPath, "desktop.ini");
-                if (!File.Exists(iniPath)) return null;
+                var iniInfo = new FileInfo(iniPath);
+                if (!iniInfo.Exists || IsCloudPlaceholderAttr(iniInfo.Attributes)) return null;
 
                 string[] lines = File.ReadAllLines(iniPath);
                 string? iconPath = null;
@@ -189,7 +241,8 @@ namespace FolderPeek.Services
                         iconPath = Path.Combine(folderPath, iconPath);
                     }
 
-                    if (File.Exists(iconPath))
+                    var iconFileInfo = new FileInfo(iconPath);
+                    if (iconFileInfo.Exists && !IsCloudPlaceholderAttr(iconFileInfo.Attributes))
                     {
                         return await ExtractIconFromFileAsync(iconPath, iconIndex, cancellationToken);
                     }

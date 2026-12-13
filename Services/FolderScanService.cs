@@ -228,7 +228,11 @@ namespace FolderPeek.Services
                         // 瀑布流全量模式留给虚拟化可视区按需异步加载，防止 2000 项卡顿
                         if (!loadAll)
                         {
-                            model.Icon = await SafeIconService.GetFileIconAsync(item.Entry.FullName, item.IsDir, cancellationToken);
+                            model.Icon = await SafeIconService.GetFileIconAsync(
+                                item.Entry.FullName,
+                                item.IsDir,
+                                model.IsCloudPlaceholder,
+                                cancellationToken);
                             if (cancellationToken.IsCancellationRequested) return result;
                         }
 
@@ -261,10 +265,12 @@ namespace FolderPeek.Services
         {
             long size = 0;
             DateTime lastWrite = DateTime.MinValue;
+            bool isCloudPlaceholder = false;
 
             try
             {
                 lastWrite = fsi.LastWriteTime;
+                isCloudPlaceholder = (((int)fsi.Attributes) & (Win32.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | Win32.FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0;
                 if (!isDir && fsi is FileInfo fi)
                 {
                     size = fi.Length;
@@ -278,6 +284,7 @@ namespace FolderPeek.Services
                 DisplayName = string.IsNullOrEmpty(fsi.Name) ? fsi.FullName : fsi.Name,
                 IsDirectory = isDir,
                 IsEllipsis = false,
+                IsCloudPlaceholder = isCloudPlaceholder,
                 FileSize = size,
                 LastWriteTime = lastWrite,
                 LoadToken = cancellationToken
